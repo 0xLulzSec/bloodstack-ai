@@ -1,0 +1,196 @@
+namespace bloodstack_ai
+
+// Eval harness basics: named cases, a runner closure, deterministic
+// checks, and a report you can gate on.
+//
+// A case feeds `input` to the runner (a model call, a tool call, a
+// whole agent turn -- the harness does not care) and checks the
+// returned text. Modes: "exact", "contains", "not_contains",
+// "starts_with", and "json_equal" (both sides parsed, numbers
+// compared by value). Unknown modes fail the case, never pass it.
+// For judged or fuzzy scoring, use run_eval_scored with your own
+// scorer closure. Pass rates are basis points (10000 = 100%) so
+// reports stay exact without floats.
+
+pub struct EvalCase {
+    name: str = "",
+    input: str = "",
+    expected: str = "",
+    mode: str = "contains",
+}
+
+pub fn eval_case(name: str, input: str, expected: str) -> EvalCase {
+    EvalCase { name: name.clone(), input: input.clone(), expected: expected.clone(), mode: "contains" }
+}
+
+pub fn eval_case_mode(name: str, input: str, expected: str, mode: str) -> EvalCase {
+    EvalCase { name: name.clone(), input: input.clone(), expected: expected.clone(), mode: mode.clone() }
+}
+
+pub struct EvalResult {
+    name: str = "",
+    passed: bool = false,
+    actual: str = "",
+    detail: str = "",
+}
+
+pub struct EvalReport {
+    total: u64 = 0,
+    passed: u64 = 0,
+    failed: u64 = 0,
+    // passed * 10000 / total, 0 when there are no cases.
+    pass_rate_bps: u64 = 0,
+    results: Vec<EvalResult> = [],
+}
+
+fn check_case(c: EvalCase, actual: str) -> (bool, str) {
+    if c.mode == "exact" {
+        if actual == c.expected { return (true, "exact match") }
+        return (false, "expected exactly: ${c.expected}")
+    }
+    if c.mode == "contains" {
+        if actual.contains(c.expected) { return (true, "contains expected text") }
+        return (false, "missing expected text: ${c.expected}")
+    }
+    if c.mode == "not_contains" {
+        if !actual.contains(c.expected) { return (true, "forbidden text absent") }
+        return (false, "contains forbidden text: ${c.expected}")
+    }
+    if c.mode == "starts_with" {
+        if actual.starts_with(c.expected) { return (true, "starts with expected text") }
+        return (false, "does not start with: ${c.expected}")
+    }
+    if c.mode == "json_equal" {
+        let want = json_parse(c.expected)
+        let got = json_parse(actual)
+        match (want, got) {
+            (.Ok(w), .Ok(g)) => {
+                if json_equal(w, g) { return (true, "json values are equal") }
+                return (false, "json differs: expected ${json_canonical(w)}, got ${json_canonical(g)}")
+            },
+            (.Err(m), _) => return (false, "expected value is not valid json: ${m}"),
+            (_, .Err(m)) => return (false, "actual value is not valid json: ${m}"),
+        }
+    }
+    (false, "unknown eval mode: ${c.mode}")
+}
+
+fn finish_report(results: Vec<EvalResult>) -> EvalReport {
+    let passed: u64 = 0
+    for result in results {
+        if result.passed { passed = passed + 1 }
+    }
+    let total = results.len()
+    EvalReport {
+        total,
+        passed,
+        failed: total - passed,
+        pass_rate_bps: if total == 0 { 0 } else { passed * 10000 / total },
+        results: results.clone(),
+    }
+}
+
+// Run every case through `runner`. A runner error fails that case
+// with the error as its detail; it does not abort the suite, and
+// duplicate or empty case names fail closed before anything runs.
+pub fn run_eval(
+    cases: Vec<EvalCase>,
+    runner: (str) -> Result<str, str>,
+) -> Result<EvalReport, str> {
+    let names = Vec.new<str>()
+    for c in cases {
+        if c.name.is_empty() { return .Err("eval case has an empty name") }
+        if names.contains(c.name) {
+            return .Err("duplicate eval case name: ${c.name}")
+        }
+        names.push(c.name.clone())
+    }
+    let results = Vec.new<EvalResult>()
+    for c in cases {
+        match runner(c.input) {
+            .Ok(actual) => {
+                let verdict = check_case(c, actual)
+                results.push(EvalResult {
+                    name: c.name.clone(),
+                    passed: verdict.0,
+                    actual: actual.clone(),
+                    detail: verdict.1,
+                })
+            },
+            .Err(m) => {
+                results.push(EvalResult {
+                    name: c.name.clone(),
+                    passed: false,
+                    actual: "",
+                    detail: "runner failed: ${m}",
+                })
+            },
+        }
+    }
+    .Ok(finish_report(results))
+}
+
+// Same suite, your scorer: (case, actual) -> passed. Use for
+// rubric checks, tool-call assertions, or a judge model call.
+pub fn run_eval_scored(
+    cases: Vec<EvalCase>,
+    runner: (str) -> Result<str, str>,
+    scorer: (EvalCase, str) -> bool,
+) -> Result<EvalReport, str> {
+    let names = Vec.new<str>()
+    for c in cases {
+        if c.name.is_empty() { return .Err("eval case has an empty name") }
+        if names.contains(c.name) {
+            return .Err("duplicate eval case name: ${c.name}")
+        }
+        names.push(c.name.clone())
+    }
+    let results = Vec.new<EvalResult>()
+    for c in cases {
+        match runner(c.input) {
+            .Ok(actual) => {
+                let passed = scorer(c, actual)
+                results.push(EvalResult {
+                    name: c.name.clone(),
+                    passed,
+                    actual: actual.clone(),
+                    detail: if passed { "scorer passed" } else { "scorer failed" },
+                })
+            },
+            .Err(m) => {
+                results.push(EvalResult {
+                    name: c.name.clone(),
+                    passed: false,
+                    actual: "",
+                    detail: "runner failed: ${m}",
+                })
+            },
+        }
+    }
+    .Ok(finish_report(results))
+}
+
+pub fn EvalReport.meets(report: EvalReport, min_pass_rate_bps: u64) -> bool {
+    report.total > 0 && report.pass_rate_bps >= min_pass_rate_bps
+}
+
+pub fn EvalReport.summary(report: EvalReport) -> str {
+    let lines = Vec.new<str>()
+    lines.push(
+        "eval: ${report.passed}/${report.total} passed (${report.pass_rate_bps} bps)",
+    )
+    for result in report.results {
+        let mark = if result.passed { "PASS" } else { "FAIL" }
+        lines.push("${mark} ${result.name}: ${result.detail}")
+    }
+    std.text.join(lines, "\n")
+}
+
+// Names of the failed cases, for CI output or a retry list.
+pub fn EvalReport.failures(report: EvalReport) -> Vec<str> {
+    let out = Vec.new<str>()
+    for result in report.results {
+        if !result.passed { out.push(result.name.clone()) }
+    }
+    out
+}

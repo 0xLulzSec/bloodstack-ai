@@ -1,0 +1,338 @@
+namespace bloodstack_ai
+
+// Provider-agnostic chat message types.
+//
+// One neutral shape for system / user / assistant / tool turns that
+// callers translate to and from whichever provider they use. The
+// JSON form (`message_to_json` / `message_from_json`) is this
+// package's own documented shape -- role plus typed content parts --
+// not a claim about any provider's wire format. Tool-call arguments
+// stay as canonical JSON text so they can be validated against a
+// pinned MCP input schema and digested for approval without a
+// provider-specific object model.
+
+@derive(Copy)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+pub fn Role.name(role: Role) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+pub fn role_from_name(name: str) -> Result<Role, str> {
+    if name == "system" { return .Ok(.System) }
+    if name == "user" { return .Ok(.User) }
+    if name == "assistant" { return .Ok(.Assistant) }
+    if name == "tool" { return .Ok(.Tool) }
+    .Err("unknown chat role: ${name}")
+}
+
+pub enum ContentPart {
+    Text(str)
+    // url may be an https URL or a data: URI; detail is "", "low",
+    // "high", or "auto" (provider hints, passed through verbatim).
+    Image { url: str, detail: str }
+    // arguments_json is canonical JSON text of the argument object.
+    ToolCall { id: str, name: str, arguments_json: str }
+    ToolResult { tool_call_id: str, content: str, is_error: bool }
+}
+
+pub fn ContentPart.kind(part: ContentPart) -> str {
+    match part {
+        .Text(_) => "text",
+        .Image { .. } => "image",
+        .ToolCall { .. } => "tool_call",
+        .ToolResult { .. } => "tool_result",
+    }
+}
+
+pub struct Message {
+    role: Role = .User,
+    // Optional speaker / tool name; empty when unused.
+    name: str = "",
+    parts: Vec<ContentPart> = [],
+}
+
+pub fn system_message(text: str) -> Message {
+    Message { role: .System, parts: [.Text(text.clone())] }
+}
+
+pub fn user_message(text: str) -> Message {
+    Message { role: .User, parts: [.Text(text.clone())] }
+}
+
+pub fn assistant_message(text: str) -> Message {
+    Message { role: .Assistant, parts: [.Text(text.clone())] }
+}
+
+// An assistant turn that requests one tool call. Arguments are
+// parsed and re-encoded canonically, so equivalent argument objects
+// always produce the same text (and the same approval digest).
+pub fn assistant_tool_call(id: str, name: str, arguments_json: str) -> Result<Message, str> {
+    if id.is_empty() { return .Err("tool call id is empty") }
+    if name.is_empty() { return .Err("tool call name is empty") }
+    let args = match json_parse(arguments_json) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("tool call arguments are not valid json: ${m}"),
+    }
+    if !(args is .Obj(_)) {
+        return .Err("tool call arguments must be a json object")
+    }
+    .Ok(Message {
+        role: .Assistant,
+        parts: [.ToolCall { id: id.clone(), name: name.clone(), arguments_json: json_canonical(args) }],
+    })
+}
+
+pub fn tool_result_message(tool_call_id: str, content: str, is_error: bool) -> Result<Message, str> {
+    if tool_call_id.is_empty() { return .Err("tool result id is empty") }
+    .Ok(Message {
+        role: .Tool,
+        parts: [.ToolResult { tool_call_id: tool_call_id.clone(), content: content.clone(), is_error }],
+    })
+}
+
+// All text parts joined with newlines; non-text parts are skipped.
+pub fn Message.text(msg: Message) -> str {
+    let pieces = Vec.new<str>()
+    for part in msg.parts {
+        match part {
+            .Text(t) => pieces.push(t.clone()),
+            _ => {},
+        }
+    }
+    std.text.join(pieces, "\n")
+}
+
+pub fn Message.tool_calls(msg: Message) -> Vec<ContentPart> {
+    let out = Vec.new<ContentPart>()
+    for part in msg.parts {
+        if part is .ToolCall { .. } { out.push(part.clone()) }
+    }
+    out
+}
+
+// Structural checks a provider would otherwise reject opaquely:
+// empty turns, tool results outside a tool turn, tool calls outside
+// an assistant turn, blank ids/names, non-object call arguments.
+pub fn Message.validate(msg: Message) -> Validation {
+    let errors = Vec.new<str>()
+    if msg.parts.is_empty() { errors.push("message has no content parts") }
+    for part in msg.parts {
+        match part {
+            .Text(t) => {
+                if t.is_empty() { errors.push("text part is empty") }
+            },
+            .Image { url, detail } => {
+                if url.is_empty() { errors.push("image part has an empty url") }
+                if !(detail == "" || detail == "low" || detail == "high" || detail == "auto") {
+                    errors.push("image detail must be low, high, or auto: ${detail}")
+                }
+                if msg.role is .Tool || msg.role is .System {
+                    errors.push("image parts belong in user or assistant messages")
+                }
+            },
+            .ToolCall { id, name, arguments_json } => {
+                if !(msg.role is .Assistant) {
+                    errors.push("tool calls belong in assistant messages")
+                }
+                if id.is_empty() { errors.push("tool call id is empty") }
+                if name.is_empty() { errors.push("tool call name is empty") }
+                let args = json_parse(arguments_json)
+                match args {
+                    .Ok(v) => {
+                        if !(v is .Obj(_)) {
+                            errors.push("tool call arguments must be a json object")
+                        }
+                    },
+                    .Err(m) => errors.push("tool call arguments are not valid json: ${m}"),
+                }
+            },
+            .ToolResult { tool_call_id, .. } => {
+                if !(msg.role is .Tool) {
+                    errors.push("tool results belong in tool messages")
+                }
+                if tool_call_id.is_empty() {
+                    errors.push("tool result id is empty")
+                }
+            },
+        }
+    }
+    Validation { ok: errors.is_empty(), errors }
+}
+
+fn part_to_json(part: ContentPart) -> Json {
+    match part {
+        .Text(t) => json_obj([("type", json_str("text")), ("text", json_str(t))]),
+        .Image { url, detail } => json_obj([
+            ("type", json_str("image")),
+            ("url", json_str(url)),
+            ("detail", json_str(detail)),
+        ]),
+        .ToolCall { id, name, arguments_json } => {
+            let args = match json_parse(arguments_json) {
+                .Ok(v) => v,
+                .Err(_) => Json.Null,
+            }
+            json_obj([
+                ("type", json_str("tool_call")),
+                ("id", json_str(id)),
+                ("name", json_str(name)),
+                ("arguments", args),
+            ])
+        },
+        .ToolResult { tool_call_id, content, is_error } => json_obj([
+            ("type", json_str("tool_result")),
+            ("tool_call_id", json_str(tool_call_id)),
+            ("content", json_str(content)),
+            ("is_error", json_bool(is_error)),
+        ]),
+    }
+}
+
+pub fn message_to_json(msg: Message) -> Json {
+    let parts = Vec.new<Json>()
+    for part in msg.parts { parts.push(part_to_json(part)) }
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push(("role", json_str(msg.role.name())))
+    if !msg.name.is_empty() { pairs.push(("name", json_str(msg.name))) }
+    pairs.push(("parts", .Arr(parts)))
+    json_obj(pairs)
+}
+
+pub fn messages_to_json(messages: Vec<Message>) -> str {
+    let items = Vec.new<Json>()
+    for msg in messages { items.push(message_to_json(msg)) }
+    json_canonical(.Arr(items))
+}
+
+fn part_from_json(node: Json) -> Result<ContentPart, str> {
+    let kind_node = node.get("type")
+    if kind_node is .None { return .Err("content part has no type") }
+    let kind = (kind_node ?? Json.Null).as_str() ?? ""
+    if kind == "text" {
+        let text = node.get("text")
+        if text is .None { return .Err("text part has no text") }
+        return .Ok(.Text((text ?? Json.Null).as_str() ?? ""))
+    }
+    if kind == "image" {
+        let url = node.get("url")
+        if url is .None { return .Err("image part has no url") }
+        let detail_node = node.get("detail")
+        let detail = if detail_node is .Some(d) { d.as_str() ?? "" } else { "" }
+        return .Ok(.Image { url: (url ?? Json.Null).as_str() ?? "", detail })
+    }
+    if kind == "tool_call" {
+        let id = node.get("id")
+        let name = node.get("name")
+        let args = node.get("arguments")
+        if id is .None || name is .None || args is .None {
+            return .Err("tool_call part needs id, name, and arguments")
+        }
+        let args_value = args ?? Json.Null
+        if !(args_value is .Obj(_)) {
+            return .Err("tool_call arguments must be a json object")
+        }
+        return .Ok(.ToolCall {
+            id: (id ?? Json.Null).as_str() ?? "",
+            name: (name ?? Json.Null).as_str() ?? "",
+            arguments_json: json_canonical(args_value),
+        })
+    }
+    if kind == "tool_result" {
+        let id = node.get("tool_call_id")
+        let content = node.get("content")
+        if id is .None || content is .None {
+            return .Err("tool_result part needs tool_call_id and content")
+        }
+        let err_node = node.get("is_error")
+        let is_error = if err_node is .Some(e) { e.as_bool() ?? false } else { false }
+        return .Ok(.ToolResult {
+            tool_call_id: (id ?? Json.Null).as_str() ?? "",
+            content: (content ?? Json.Null).as_str() ?? "",
+            is_error,
+        })
+    }
+    .Err("unknown content part type: ${kind}")
+}
+
+pub fn message_from_json(node: Json) -> Result<Message, str> {
+    let role_node = node.get("role")
+    if role_node is .None { return .Err("message has no role") }
+    let role = match role_from_name((role_node ?? Json.Null).as_str() ?? "") {
+        .Ok(r) => r,
+        .Err(m) => return .Err(m),
+    }
+    let name_node = node.get("name")
+    let name = if name_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    let parts_node = node.get("parts")
+    if parts_node is .None { return .Err("message has no parts") }
+    let parts = Vec.new<ContentPart>()
+    match parts_node ?? Json.Null {
+        .Arr(items) => {
+            for item in items {
+                let part = match part_from_json(item) {
+                    .Ok(p) => p,
+                    .Err(m) => return .Err(m),
+                }
+                parts.push(part)
+            }
+        },
+        _ => return .Err("message parts must be an array"),
+    }
+    let msg = Message { role, name, parts }
+    let check = msg.validate()
+    if !check.ok {
+        return .Err("invalid message: ${std.text.join(check.errors, "; ")}")
+    }
+    .Ok(msg)
+}
+
+pub fn messages_from_json(text: str) -> Result<Vec<Message>, str> {
+    let root = match json_parse(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("messages are not valid json: ${m}"),
+    }
+    match root {
+        .Arr(items) => {
+            let out = Vec.new<Message>()
+            for item in items {
+                let msg = match message_from_json(item) {
+                    .Ok(m) => m,
+                    .Err(m) => return .Err(m),
+                }
+                out.push(msg)
+            }
+            .Ok(out)
+        },
+        _ => .Err("messages must be a json array"),
+    }
+}
+
+// Token accounting in the same neutral shape. Providers report
+// these under different names; callers map once, then add up.
+@derive(Copy)
+pub struct Usage {
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+}
+
+pub fn Usage.total(usage: Usage) -> u64 {
+    usage.input_tokens + usage.output_tokens
+}
+
+pub fn Usage.add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens + b.input_tokens,
+        output_tokens: a.output_tokens + b.output_tokens,
+    }
+}

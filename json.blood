@@ -1,0 +1,515 @@
+namespace bloodstack_ai
+
+// bloodstack-ai: AI layer in pure Blood Lang.
+//
+// This file is the JSON core everything else builds on: a strict
+// parser (duplicate keys, trailing content, lone surrogates, and
+// non-JSON numbers are refused), a canonical encoder (object keys
+// sorted, minimal escapes, no whitespace) used for schema pinning
+// and argument digests, and small accessors. Number lexemes are
+// preserved as written, so canonical form normalizes key order,
+// whitespace, and string escapes but not `1` vs `1.0`.
+
+pub enum Json {
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<Json>)
+    Obj(Vec<(str, Json)>)
+}
+
+pub const MAX_JSON_BYTES: u64 = 1048576
+pub const MAX_JSON_DEPTH: u64 = 64
+
+pub fn Json.kind(v: Json) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Arr(_) => "array",
+        .Obj(_) => "object",
+    }
+}
+
+pub fn Json.get(v: Json, key: str) -> Option<Json> {
+    match v {
+        .Obj(pairs) => {
+            for pair in pairs {
+                if pair.0 == key { return .Some(pair.1.clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn Json.at(v: Json, index: u64) -> Option<Json> {
+    match v {
+        .Arr(items) => {
+            if index < items.len() { .Some(items[index].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn Json.as_str(v: Json) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_bool(v: Json) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_f64(v: Json) -> Option<f64> {
+    match v {
+        .Num(raw) => {
+            let r = try std.num.parse_f64(raw)
+            r.ok()
+        },
+        _ => .None,
+    }
+}
+
+pub fn Json.as_i64(v: Json) -> Option<i64> {
+    match v {
+        .Num(raw) => {
+            if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+                return .None
+            }
+            let r: Option<i64> = try std.num.parse_i64(raw)
+            r
+        },
+        _ => .None,
+    }
+}
+
+pub fn Json.len(v: Json) -> u64 {
+    match v {
+        .Arr(items) => items.len(),
+        .Obj(pairs) => pairs.len(),
+        .Str(s) => s.len(),
+        _ => 0,
+    }
+}
+
+pub fn json_obj(pairs: Vec<(str, Json)>) -> Json { .Obj(pairs.clone()) }
+pub fn json_str(s: str) -> Json { .Str(s.clone()) }
+pub fn json_bool(b: bool) -> Json { .Bool(b) }
+pub fn json_u64(n: u64) -> Json { .Num("${n}") }
+pub fn json_i64(n: i64) -> Json { .Num("${n}") }
+
+// Structural equality; numbers compare by value, so 1 equals 1.0.
+pub fn json_equal(a: Json, b: Json) -> bool {
+    if a is .Num(_) && b is .Num(_) {
+        let x = a.as_f64() ?? 0.0
+        let y = b.as_f64() ?? 0.0
+        // Raw lexemes that overflow f64 fall back to text equality.
+        if a.as_f64() is .None || b.as_f64() is .None {
+            return json_canonical(a) == json_canonical(b)
+        }
+        return x == y
+    }
+    if a.kind() != b.kind() { return false }
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Arr(xs), .Arr(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0
+            loop {
+                if i >= xs.len() { break }
+                if !json_equal(xs[i], ys[i]) { return false }
+                i = i + 1
+            }
+            true
+        },
+        (.Obj(xs), .Obj(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for pair in xs {
+                let other = b.get(pair.0)
+                if other is .None { return false }
+                if !json_equal(pair.1, other ?? .Null) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------- canonical encoding ----------
+
+fn push_json_string(out: str, s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(out)
+    buf.push_byte(34)
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b < 32 {
+            buf.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            buf.push_byte(hex.byte((b >> 4).to_u64()))
+            buf.push_byte(hex.byte((b & 15).to_u64()))
+        } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.push_byte(34)
+    buf.to_str() ?? out.clone()
+}
+
+pub fn json_escape(s: str) -> str {
+    let quoted = push_json_string("", s)
+    if quoted.len() >= 2 { quoted[1..quoted.len() - 1].clone() } else { "" }
+}
+
+pub fn json_canonical(v: Json) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(raw) => raw.clone(),
+        .Str(s) => push_json_string("", s),
+        .Arr(items) => {
+            let out = "["
+            let i: u64 = 0
+            loop {
+                if i >= items.len() { break }
+                if i > 0 { out.push(",") }
+                out.push(json_canonical(items[i]))
+                i = i + 1
+            }
+            out.push("]")
+            out
+        },
+        .Obj(pairs) => {
+            // Insertion sort by key; schemas and tool arguments are small.
+            let sorted = pairs.clone()
+            let i: u64 = 1
+            loop {
+                if i >= sorted.len() { break }
+                let j = i
+                loop {
+                    if j == 0 { break }
+                    if sorted[j - 1].0 <= sorted[j].0 { break }
+                    let tmp = sorted[j - 1].clone()
+                    sorted[j - 1] = sorted[j].clone()
+                    sorted[j] = tmp
+                    j = j - 1
+                }
+                i = i + 1
+            }
+            let out = "{"
+            let k: u64 = 0
+            loop {
+                if k >= sorted.len() { break }
+                if k > 0 { out.push(",") }
+                out = push_json_string(out, sorted[k].0)
+                out.push(":")
+                out.push(json_canonical(sorted[k].1))
+                k = k + 1
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+// ---------- strict parsing ----------
+
+struct Parser {
+    s: str
+    pos: u64
+}
+
+fn Parser.peek(p: Parser) -> i64 {
+    if p.pos >= p.s.len() { -1 } else { p.s.byte(p.pos).to_i64() }
+}
+
+fn Parser.skip_ws(mut p: Parser) {
+    loop {
+        let b = p.peek()
+        if b == 32 || b == 9 || b == 10 || b == 13 { p.pos = p.pos + 1 }
+        else { break }
+    }
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + (cp >> 6)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + (cp >> 12)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else {
+        buf.push_byte((240 + (cp >> 18)).to_u8())
+        buf.push_byte((128 + ((cp >> 12) & 63)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    }
+}
+
+// Reads exactly four hex digits at p.pos; advances past them.
+fn Parser.hex4(mut p: Parser) -> Result<u64, str> {
+    if p.pos + 4 > p.s.len() { return .Err("truncated \\u escape at ${p.pos}") }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let digit = hex_val(p.s.byte(p.pos + i))
+        if digit < 0 { return .Err("bad hex digit in \\u escape at ${p.pos + i}") }
+        value = value * 16 + digit.to_u64()
+        i = i + 1
+    }
+    p.pos = p.pos + 4
+    .Ok(value)
+}
+
+fn Parser.string(mut p: Parser) -> Result<str, str> {
+    // Caller has checked the opening quote.
+    p.pos = p.pos + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.s.len() { return .Err("unterminated string") }
+        let b = p.s.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        }
+        if b < 32 { return .Err("control character in string at ${p.pos}") }
+        if b == 92 {
+            if p.pos + 1 >= p.s.len() { return .Err("unterminated escape") }
+            let esc = p.s.byte(p.pos + 1)
+            p.pos = p.pos + 2
+            if esc == 34 { buf.push_byte(34) }
+            else if esc == 92 { buf.push_byte(92) }
+            else if esc == 47 { buf.push_byte(47) }
+            else if esc == 98 { buf.push_byte(8) }
+            else if esc == 102 { buf.push_byte(12) }
+            else if esc == 110 { buf.push_byte(10) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 117 {
+                let first = match p.hex4() {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(m),
+                }
+                if first >= 55296 && first <= 56319 {
+                    // High surrogate: a low surrogate must follow.
+                    if p.pos + 1 >= p.s.len()
+                        || p.s.byte(p.pos) != 92 || p.s.byte(p.pos + 1) != 117 {
+                        return .Err("lone high surrogate in string")
+                    }
+                    p.pos = p.pos + 2
+                    let second = match p.hex4() {
+                        .Ok(v) => v,
+                        .Err(m) => return .Err(m),
+                    }
+                    if second < 56320 || second > 57343 {
+                        return .Err("high surrogate not followed by low surrogate")
+                    }
+                    let cp = 65536 + (first - 55296) * 1024 + (second - 56320)
+                    push_utf8(mut buf, cp)
+                } else if first >= 56320 && first <= 57343 {
+                    return .Err("lone low surrogate in string")
+                } else {
+                    push_utf8(mut buf, first)
+                }
+            } else {
+                return .Err("bad escape at ${p.pos - 2}")
+            }
+        } else {
+            buf.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+    let decoded = try buf.to_str()
+    match decoded {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("string is not valid utf-8"),
+    }
+}
+
+fn is_digit(b: i64) -> bool { b >= 48 && b <= 57 }
+
+fn Parser.number(mut p: Parser) -> Result<Json, str> {
+    let start = p.pos
+    if p.peek() == 45 { p.pos = p.pos + 1 }
+    if !is_digit(p.peek()) { return .Err("bad number at ${start}") }
+    if p.peek() == 48 {
+        p.pos = p.pos + 1
+    } else {
+        loop {
+            if !is_digit(p.peek()) { break }
+            p.pos = p.pos + 1
+        }
+    }
+    if p.peek() == 46 {
+        p.pos = p.pos + 1
+        if !is_digit(p.peek()) { return .Err("bad fraction at ${start}") }
+        loop {
+            if !is_digit(p.peek()) { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let e = p.peek()
+    if e == 101 || e == 69 {
+        p.pos = p.pos + 1
+        let sign = p.peek()
+        if sign == 43 || sign == 45 { p.pos = p.pos + 1 }
+        if !is_digit(p.peek()) { return .Err("bad exponent at ${start}") }
+        loop {
+            if !is_digit(p.peek()) { break }
+            p.pos = p.pos + 1
+        }
+    }
+    .Ok(.Num(p.s[start..p.pos].clone()))
+}
+
+fn Parser.literal(mut p: Parser, word: str, value: Json) -> Result<Json, str> {
+    if p.pos + word.len() > p.s.len() { return .Err("bad literal at ${p.pos}") }
+    if p.s[p.pos..p.pos + word.len()] != word {
+        return .Err("bad literal at ${p.pos}")
+    }
+    p.pos = p.pos + word.len()
+    .Ok(value.clone())
+}
+
+fn Parser.value(mut p: Parser, depth: u64) -> Result<Json, str> {
+    if depth > MAX_JSON_DEPTH { return .Err("json nested too deeply") }
+    p.skip_ws()
+    let b = p.peek()
+    if b < 0 { return .Err("unexpected end of json") }
+    if b == 123 {
+        p.pos = p.pos + 1
+        let pairs = Vec.new<(str, Json)>()
+        p.skip_ws()
+        if p.peek() == 125 {
+            p.pos = p.pos + 1
+            return .Ok(.Obj(pairs))
+        }
+        loop {
+            p.skip_ws()
+            if p.peek() != 34 { return .Err("object key must be a string at ${p.pos}") }
+            let key = match p.string() {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            for pair in pairs {
+                if pair.0 == key { return .Err("duplicate object key: ${key}") }
+            }
+            p.skip_ws()
+            if p.peek() != 58 { return .Err("expected : at ${p.pos}") }
+            p.pos = p.pos + 1
+            let item = match p.value(depth + 1) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            pairs.push((key, item))
+            p.skip_ws()
+            if p.peek() == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p.peek() == 125 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected , or } at ${p.pos}")
+        }
+        return .Ok(.Obj(pairs))
+    }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let items = Vec.new<Json>()
+        p.skip_ws()
+        if p.peek() == 93 {
+            p.pos = p.pos + 1
+            return .Ok(.Arr(items))
+        }
+        loop {
+            let item = match p.value(depth + 1) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            items.push(item)
+            p.skip_ws()
+            if p.peek() == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p.peek() == 93 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected , or ] at ${p.pos}")
+        }
+        return .Ok(.Arr(items))
+    }
+    if b == 34 {
+        let s = match p.string() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        return .Ok(.Str(s))
+    }
+    if b == 116 { return p.literal("true", .Bool(true)) }
+    if b == 102 { return p.literal("false", .Bool(false)) }
+    if b == 110 { return p.literal("null", .Null) }
+    if b == 45 || is_digit(b) { return p.number() }
+    .Err("unexpected character at ${p.pos}")
+}
+
+pub fn json_parse(text: str) -> Result<Json, str> {
+    if text.len() > MAX_JSON_BYTES { return .Err("json is too large") }
+    let p = Parser { s: text.clone(), pos: 0 }
+    let value = match p.value(0) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    p.skip_ws()
+    if p.pos != p.s.len() { return .Err("trailing content after json at ${p.pos}") }
+    .Ok(value)
+}
+
+// SHA-256 of the UTF-8 bytes, lowercase hex. Used for schema pins
+// and approval-request argument digests.
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let b = digest[i]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}

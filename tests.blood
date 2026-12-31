@@ -1,0 +1,527 @@
+namespace bloodstack_ai
+
+// Tests run entirely against MockServer: no network, no subprocess,
+// no provider. Request ids are deterministic (initialize=1,
+// tools/list=2, tools/call=3, then incrementing), so scripted
+// responses carry the id the client will expect.
+
+fn add_tool_json() -> str {
+    "{\"name\":\"add\",\"description\":\"Add two integers\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}}"
+}
+
+fn init_routes() -> Vec<(str, str)> {
+    [
+        ("\"method\":\"notifications/initialized\"", ""),
+        (
+            "\"method\":\"initialize\"",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"2.0\"},\"instructions\":\"be nice\"}}",
+        ),
+    ]
+}
+
+fn mock_with_tools() -> MockServer {
+    let routes = init_routes()
+    routes.push((
+        "\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}]}}",
+    ))
+    routes.push((
+        "\"method\":\"tools/call\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"42\"}],\"structuredContent\":{\"sum\":42},\"isError\":false}}",
+    ))
+    MockServer.new(routes)
+}
+
+fn connected(mut mock: MockServer) -> Client {
+    let client = Client.new(ClientConfig {})
+    let init = client.initialize({ req => mock.handle(req) })
+    assert init is .Ok(_)
+    let listed = client.list_tools({ req => mock.handle(req) })
+    assert listed is .Ok(_)
+    client
+}
+
+fn err_text(r: Result<ToolResult, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(m) => m.clone(),
+    }
+}
+
+// ---------- json core ----------
+
+test "json canonical sorts keys and escapes minimally" {
+    let v = json_parse("{\"b\":1,\"a\":[true,null,\"x\\n\\u0041\"]}")
+    assert v is .Ok(_)
+    let parsed = match v { .Ok(x) => x, .Err(_) => Json.Null }
+    assert json_canonical(parsed) == "{\"a\":[true,null,\"x\\nA\"],\"b\":1}"
+}
+
+test "json parses surrogate pairs and rejects lone surrogates" {
+    let ok = json_parse("\"\\ud83d\\ude00\"")
+    assert ok is .Ok(_)
+    let parsed = match ok { .Ok(x) => x, .Err(_) => Json.Null }
+    assert (parsed.as_str() ?? "") == "😀"
+    assert json_parse("\"\\ud83d x\"") is .Err(_)
+    assert json_parse("\"\\ude00\"") is .Err(_)
+}
+
+test "json rejects duplicate keys trailing content and bad numbers" {
+    assert json_parse("{\"a\":1,\"a\":2}") is .Err(_)
+    assert json_parse("{\"a\":1} extra") is .Err(_)
+    assert json_parse("01") is .Err(_)
+    assert json_parse("1.") is .Err(_)
+    assert json_parse("[1,]") is .Err(_)
+    assert json_parse("") is .Err(_)
+    assert json_parse("{\"a\":}") is .Err(_)
+}
+
+test "json equal compares numbers by value and objects by key" {
+    let a = match json_parse("{\"x\":1,\"y\":[2.0]}") { .Ok(v) => v, .Err(_) => Json.Null }
+    let b = match json_parse("{\"y\":[2],\"x\":1.0}") { .Ok(v) => v, .Err(_) => Json.Null }
+    assert json_equal(a, b)
+    let c = match json_parse("{\"x\":1}") { .Ok(v) => v, .Err(_) => Json.Null }
+    assert !json_equal(a, c)
+}
+
+test "sha256 hex matches the known empty and abc digests" {
+    assert sha256_hex("")
+        == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc")
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+// ---------- schema validation and pinning ----------
+
+test "schema validates required additional and integer" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    assert validate_json("{\"a\":3}", schema).ok
+    assert !validate_json("{}", schema).ok
+    assert !validate_json("{\"a\":1.5}", schema).ok
+    assert !validate_json("{\"a\":3,\"b\":1}", schema).ok
+    assert validate_json("{\"a\":3.0}", schema).ok
+}
+
+test "schema validates enum bounds lengths and combinators" {
+    assert validate_json("\"red\"", "{\"enum\":[\"red\",\"blue\"]}").ok
+    assert !validate_json("\"green\"", "{\"enum\":[\"red\",\"blue\"]}").ok
+    assert !validate_json("5", "{\"type\":\"number\",\"exclusiveMaximum\":5}").ok
+    assert validate_json("4", "{\"type\":\"number\",\"exclusiveMaximum\":5}").ok
+    // minLength counts characters, not bytes: é is one character.
+    assert validate_json("\"é\"", "{\"type\":\"string\",\"minLength\":1,\"maxLength\":1}").ok
+    assert !validate_json("\"éé\"", "{\"type\":\"string\",\"maxLength\":1}").ok
+    assert validate_json("[1,2]", "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":2}").ok
+    assert !validate_json("[1,\"x\"]", "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}").ok
+    assert validate_json("3", "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}").ok
+    assert !validate_json("3", "{\"oneOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]}").ok
+    assert !validate_json("3", "{\"not\":{\"type\":\"integer\"}}").ok
+    assert validate_json("null", "{\"type\":[\"string\",\"null\"]}").ok
+}
+
+test "schema fails closed on unsupported keywords" {
+    let check = validate_json("\"abc\"", "{\"type\":\"string\",\"pattern\":\"^a\"}")
+    assert !check.ok
+    assert std.text.join(check.errors, " ").contains("unsupported schema keyword: pattern")
+    assert !validate_json("1", "{\"$$ref\":\"#/defs/x\"}").ok
+    // Annotations are fine.
+    assert validate_json("1", "{\"title\":\"n\",\"description\":\"d\",\"type\":\"integer\"}").ok
+}
+
+test "schema pins ignore key order and detect changes" {
+    let pin = match pin_schema_json("add", "{\"type\":\"object\",\"required\":[\"a\"]}") {
+        .Ok(p) => p,
+        .Err(_) => SchemaPin {},
+    }
+    assert pin.intact()
+    let same = match json_parse("{\"required\":[\"a\"],\"type\":\"object\"}") {
+        .Ok(v) => v,
+        .Err(_) => Json.Null,
+    }
+    assert verify_pins([pin.clone()], [("add", same.clone())]).ok
+    let changed = match json_parse("{\"type\":\"object\",\"required\":[\"a\",\"b\"]}") {
+        .Ok(v) => v,
+        .Err(_) => Json.Null,
+    }
+    let report = verify_pins([pin.clone()], [("add", changed), ("extra", same.clone())])
+    assert !report.ok
+    assert report.changed == ["add"]
+    assert report.added == ["extra"]
+    let removed = verify_pins([pin.clone()], [])
+    assert removed.removed == ["add"]
+    let corrupt = SchemaPin { name: "add", canonical: "{}", digest: pin.digest }
+    assert !corrupt.intact()
+}
+
+// ---------- approval gate ----------
+
+test "approval policy matrix fails closed" {
+    let deny = ApprovalPolicy { mode: "allow_all", deny: ["rm"] }
+    assert deny.decide("rm") is .Deny(_)
+    assert deny.decide("add") is .Allow
+    let require = ApprovalPolicy { mode: "allow_all", require: ["pay"] }
+    assert require.decide("pay") is .NeedsApproval(_)
+    let allow_list = policy_allow_list(["add"])
+    assert allow_list.decide("add") is .Allow
+    assert allow_list.decide("rm") is .Deny(_)
+    let gated = ApprovalPolicy { mode: "require_approval", allow: ["add"] }
+    assert gated.decide("add") is .Allow
+    assert gated.decide("pay") is .NeedsApproval(_)
+    assert policy_deny_all().decide("add") is .Deny(_)
+    let unknown = ApprovalPolicy { mode: "yolo" }
+    assert unknown.decide("add") is .Deny(_)
+}
+
+// ---------- mcp client over mock transport ----------
+
+test "initialize negotiates and records server info" {
+    let mock = mock_with_tools()
+    let client = Client.new(ClientConfig {})
+    let info = match client.initialize({ req => mock.handle(req) }) {
+        .Ok(v) => v,
+        .Err(_) => ServerInfo {},
+    }
+    assert info.name == "mock"
+    assert info.version == "2.0"
+    assert info.protocol_version == "2025-06-18"
+    assert info.instructions == "be nice"
+    assert client.initialized
+    // Request then notifications/initialized, in that order.
+    assert mock.requests.len() == 2
+    assert mock.requests[0].contains("\"method\":\"initialize\"")
+    assert mock.requests[1].contains("notifications/initialized")
+    assert client.initialize({ req => mock.handle(req) }) is .Err(_)
+}
+
+test "initialize refuses an unsupported protocol version" {
+    let mock = MockServer.new([
+        ("\"method\":\"initialize\"", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"serverInfo\":{\"name\":\"old\",\"version\":\"0\"}}}"),
+    ])
+    let client = Client.new(ClientConfig {})
+    let result = client.initialize({ req => mock.handle(req) })
+    assert result is .Err(_)
+    assert !client.initialized
+}
+
+test "tools list parses tools and paginates by cursor" {
+    let routes = init_routes()
+    routes.push((
+        "\"cursor\":\"page2\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+    ))
+    routes.push((
+        "\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}],\"nextCursor\":\"page2\"}}",
+    ))
+    let mock = MockServer.new(routes)
+    let client = Client.new(ClientConfig {})
+    assert client.initialize({ req => mock.handle(req) }) is .Ok(_)
+    let tools = match client.list_tools({ req => mock.handle(req) }) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<Tool>(),
+    }
+    assert tools.len() == 2
+    assert tools[0].name == "add"
+    assert tools[1].name == "echo"
+    assert client.tools_listed
+}
+
+test "tools list refuses duplicates and missing schemas" {
+    let routes = init_routes()
+    routes.push((
+        "\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()},${add_tool_json()}]}}",
+    ))
+    let mock = MockServer.new(routes)
+    let client = Client.new(ClientConfig {})
+    assert client.initialize({ req => mock.handle(req) }) is .Ok(_)
+    assert client.list_tools({ req => mock.handle(req) }) is .Err(_)
+    assert !client.tools_listed
+}
+
+test "pinned client refuses a changed tool schema" {
+    let pin = match pin_schema_json(
+        "add",
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}",
+    ) {
+        .Ok(p) => p,
+        .Err(_) => SchemaPin {},
+    }
+    let mock = mock_with_tools()
+    let client = Client.with_pins(ClientConfig {}, [pin])
+    assert client.initialize({ req => mock.handle(req) }) is .Ok(_)
+    let listed = client.list_tools({ req => mock.handle(req) })
+    assert listed is .Err(_)
+    let message = match listed { .Ok(_) => "", .Err(m) => m }
+    assert message.contains("schema pin mismatch")
+    assert message.contains("changed: add")
+    assert client.tools.is_empty()
+}
+
+test "pin current tools then relist against the pins" {
+    let mock = mock_with_tools()
+    let client = connected(mut mock)
+    let pins = match client.pin_current_tools() {
+        .Ok(p) => p,
+        .Err(_) => Vec.new<SchemaPin>(),
+    }
+    assert pins.len() == 1
+    assert pins[0].name == "add"
+    assert pins[0].intact()
+}
+
+test "approved tool call sends canonical arguments and parses result" {
+    let mock = mock_with_tools()
+    let client = connected(mut mock)
+    let result = match client.call_tool(
+        { req => mock.handle(req) },
+        policy_require_approval(),
+        "add",
+        "{\"b\":2,\"a\":40}",
+        { req => req.arguments_json == "{\"a\":40,\"b\":2}"
+            && req.arguments_digest == sha256_hex("{\"a\":40,\"b\":2}")
+            && req.schema_digest.len() == 64 },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => ToolResult {},
+    }
+    assert result.text == "42"
+    assert result.structured_json == "{\"sum\":42}"
+    assert !result.is_error
+    let sent = mock.requests[mock.requests.len() - 1]
+    assert sent.contains("\"method\":\"tools/call\"")
+    assert sent.contains("\"arguments\":{\"a\":40,\"b\":2}")
+}
+
+test "denied approval sends nothing over the transport" {
+    let mock = mock_with_tools()
+    let client = connected(mut mock)
+    let before = mock.requests.len()
+    let refused = client.call_tool(
+        { req => mock.handle(req) },
+        policy_require_approval(),
+        "add",
+        "{\"a\":1,\"b\":2}",
+        { _req => false },
+    )
+    assert err_text(refused).contains("not approved")
+    assert mock.requests.len() == before
+    let policy_denied = client.call_tool(
+        { req => mock.handle(req) },
+        policy_deny_all(),
+        "add",
+        "{\"a\":1,\"b\":2}",
+        { _req => true },
+    )
+    assert err_text(policy_denied).contains("denied by approval policy")
+    assert mock.requests.len() == before
+}
+
+test "schema invalid and unknown tool calls send nothing" {
+    let mock = mock_with_tools()
+    let client = connected(mut mock)
+    let before = mock.requests.len()
+    let invalid = client.call_tool(
+        { req => mock.handle(req) },
+        policy_allow_all(),
+        "add",
+        "{\"a\":\"x\",\"b\":2}",
+        { _req => true },
+    )
+    assert err_text(invalid).contains("fail its input schema")
+    let unknown = client.call_tool(
+        { req => mock.handle(req) },
+        policy_allow_all(),
+        "rm",
+        "{}",
+        { _req => true },
+    )
+    assert err_text(unknown).contains("unknown tool")
+    let not_object = client.call_tool(
+        { req => mock.handle(req) },
+        policy_allow_all(),
+        "add",
+        "[1,2]",
+        { _req => true },
+    )
+    assert err_text(not_object).contains("must be a json object")
+    assert mock.requests.len() == before
+}
+
+test "tool level error is a result not a client failure" {
+    let routes = init_routes()
+    routes.push((
+        "\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}]}}",
+    ))
+    routes.push((
+        "\"method\":\"tools/call\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}",
+    ))
+    let mock = MockServer.new(routes)
+    let client = connected(mut mock)
+    let result = match client.call_tool(
+        { req => mock.handle(req) },
+        policy_allow_list(["add"]),
+        "add",
+        "{\"a\":1,\"b\":2}",
+        { _req => false },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => ToolResult {},
+    }
+    assert result.is_error
+    assert result.text == "boom"
+}
+
+test "rpc errors id mismatch and transport failure surface" {
+    let routes = init_routes()
+    routes.push((
+        "\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}]}}",
+    ))
+    routes.push((
+        "\"method\":\"tools/call\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"bad params\"}}",
+    ))
+    let mock = MockServer.new(routes)
+    let client = connected(mut mock)
+    let failed = client.call_tool(
+        { req => mock.handle(req) },
+        policy_allow_all(),
+        "add",
+        "{\"a\":1,\"b\":2}",
+        { _req => true },
+    )
+    assert err_text(failed).contains("rpc error -32602: bad params")
+    assert parse_response("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}", 3) is .Err(_)
+    assert parse_response("", 3) is .Err(_)
+    assert parse_response("{\"jsonrpc\":\"1.0\",\"id\":3,\"result\":{}}", 3) is .Err(_)
+    let down = MockServer.new([])
+    down.fail_with = "connection refused"
+    let fresh = Client.new(ClientConfig {})
+    let init = fresh.initialize({ req => down.handle(req) })
+    assert init is .Err(_)
+    let message = match init { .Ok(_) => "", .Err(m) => m }
+    assert message.contains("transport failed for initialize: connection refused")
+}
+
+test "call before initialize is refused" {
+    let mock = mock_with_tools()
+    let client = Client.new(ClientConfig {})
+    let result = client.call_tool(
+        { req => mock.handle(req) },
+        policy_allow_all(),
+        "add",
+        "{\"a\":1,\"b\":2}",
+        { _req => true },
+    )
+    assert err_text(result).contains("not initialized")
+    assert mock.requests.is_empty()
+}
+
+// ---------- chat types ----------
+
+test "chat messages round trip through neutral json" {
+    let call = match assistant_tool_call("call-1", "add", "{\"b\":2,\"a\":40}") {
+        .Ok(m) => m,
+        .Err(_) => Message {},
+    }
+    let result = match tool_result_message("call-1", "42", false) {
+        .Ok(m) => m,
+        .Err(_) => Message {},
+    }
+    let messages: Vec<Message> = [
+        system_message("be brief"),
+        user_message("add 40 and 2"),
+        call,
+        result,
+        assistant_message("42"),
+    ]
+    let text = messages_to_json(messages)
+    assert text.contains("\"arguments\":{\"a\":40,\"b\":2}")
+    let back = match messages_from_json(text) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<Message>(),
+    }
+    assert back.len() == 5
+    assert back[0].role is .System
+    assert back[1].text() == "add 40 and 2"
+    assert back[2].tool_calls().len() == 1
+    assert back[3].role is .Tool
+    assert back[4].text() == "42"
+    assert messages_to_json(back) == text
+}
+
+test "chat validation catches misplaced parts" {
+    let bad = Message {
+        role: .User,
+        parts: [.ToolResult { tool_call_id: "x", content: "y", is_error: false }],
+    }
+    assert !bad.validate().ok
+    assert assistant_tool_call("", "add", "{}") is .Err(_)
+    assert assistant_tool_call("id", "add", "[1]") is .Err(_)
+    assert messages_from_json("[{\"role\":\"narrator\",\"parts\":[]}]") is .Err(_)
+    let usage = Usage { input_tokens: 10, output_tokens: 5 }
+        .add(Usage { input_tokens: 1, output_tokens: 2 })
+    assert usage.total() == 18
+}
+
+// ---------- eval harness ----------
+
+test "eval runs modes and reports failures" {
+    let report = match run_eval(
+        [
+            eval_case("contains", "hi", "hello"),
+            eval_case_mode("exact", "bye", "goodbye", "exact"),
+            eval_case_mode("json", "sum", "{\"sum\":42}", "json_equal"),
+            eval_case_mode("absent", "safe", "secret", "not_contains"),
+            eval_case_mode("boom", "explode", "x", "contains"),
+        ],
+        { input => if input == "hi" { .Ok("hello there") }
+            else if input == "bye" { .Ok("goodbye") }
+            else if input == "sum" { .Ok("{\"sum\":42.0}") }
+            else if input == "safe" { .Ok("all clear") }
+            else { .Err("runner down") } },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => EvalReport {},
+    }
+    assert report.total == 5
+    assert report.passed == 4
+    assert report.failed == 1
+    assert report.pass_rate_bps == 8000
+    assert report.meets(8000)
+    assert !report.meets(8001)
+    assert report.failures() == ["boom"]
+    assert report.summary().contains("4/5 passed")
+}
+
+test "eval rejects duplicate names and unknown modes fail" {
+    let dup = run_eval(
+        [eval_case("a", "x", "x"), eval_case("a", "y", "y")],
+        { _input => .Ok("x") },
+    )
+    assert dup is .Err(_)
+    let report = match run_eval(
+        [eval_case_mode("weird", "x", "x", "fuzzy")],
+        { _input => .Ok("x") },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => EvalReport {},
+    }
+    assert report.passed == 0
+    assert report.results[0].detail.contains("unknown eval mode")
+}
+
+test "eval scored uses the caller scorer" {
+    let report = match run_eval_scored(
+        [eval_case("long", "q", "")],
+        { _input => .Ok("a reasonably long answer") },
+        { _case, actual => actual.len() > 10 },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => EvalReport {},
+    }
+    assert report.passed == 1
+    assert report.pass_rate_bps == 10000
+}

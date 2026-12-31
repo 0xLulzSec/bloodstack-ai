@@ -1,0 +1,9 @@
+/// AI layer in pure Blood: MCP JSON-RPC client core, schema pinning and validation, tool-call approval gate, provider-agnostic chat types, and an eval harness.
+Package {
+    name: "bloodstack_ai"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "bloodstack_ai.main"
+    caps: [.Stdio]
+    deps: []
+}

@@ -1,0 +1,444 @@
+namespace bloodstack_ai
+
+// JSON Schema validation (a documented subset) and schema pinning.
+//
+// Supported assertions: type (one name or an array of names, with
+// "integer" checked by value), enum, const, properties, required,
+// additionalProperties (boolean or schema), items (schema),
+// minItems, maxItems, minLength, maxLength (in characters),
+// minimum, maximum, exclusiveMinimum, exclusiveMaximum (numeric,
+// draft 2020-12 form), minProperties, maxProperties, allOf, anyOf,
+// oneOf, not. Annotation keywords (title, description, default,
+// examples, deprecated, readOnly, writeOnly, $schema, $id, $comment)
+// are ignored. Anything else -- $ref, pattern, format, contains,
+// propertyNames, patternProperties, if/then/else, and so on -- is an
+// error, never silently ignored: validation fails closed rather
+// than pretending an unchecked constraint held.
+//
+// Pinning: a pin is the SHA-256 of a schema's canonical JSON. Pin
+// the tools a server advertised once; on later connects, verify the
+// advertised set against the pins and refuse added, removed, or
+// changed schemas until a human re-pins. That turns silent tool
+// redefinition (a classic prompt-injection / rug-pull vector) into a
+// loud failure.
+
+pub struct Validation {
+    ok: bool = true,
+    errors: Vec<str> = [],
+}
+
+fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        // Count every byte that is not a UTF-8 continuation byte.
+        if (s.byte(i) & 192) != 128 { count = count + 1 }
+        i = i + 1
+    }
+    count
+}
+
+fn is_integer(v: Json) -> bool {
+    if v.as_i64() is .Some(_) { return true }
+    let f = v.as_f64()
+    if f is .None { return false }
+    let x = f ?? 0.0
+    if x > 9007199254740991.0 || x < -9007199254740991.0 { return false }
+    x - x.to_i64().to_f64() == 0.0
+}
+
+fn type_matches(v: Json, name: str) -> bool {
+    if name == "integer" { return v.kind() == "number" && is_integer(v) }
+    if name == "number" { return v.kind() == "number" }
+    v.kind() == name
+}
+
+fn is_annotation(key: str) -> bool {
+    key == "title" || key == "description" || key == "default"
+        || key == "examples" || key == "deprecated" || key == "readOnly"
+        || key == "writeOnly" || key == "$$schema" || key == "$$id"
+        || key == "$$comment"
+}
+
+fn is_supported(key: str) -> bool {
+    key == "type" || key == "enum" || key == "const"
+        || key == "properties" || key == "required"
+        || key == "additionalProperties" || key == "items"
+        || key == "minItems" || key == "maxItems"
+        || key == "minLength" || key == "maxLength"
+        || key == "minimum" || key == "maximum"
+        || key == "exclusiveMinimum" || key == "exclusiveMaximum"
+        || key == "minProperties" || key == "maxProperties"
+        || key == "allOf" || key == "anyOf" || key == "oneOf"
+        || key == "not" || is_annotation(key)
+}
+
+fn schema_pairs(schema: Json) -> Vec<(str, Json)> {
+    match schema {
+        .Obj(pairs) => pairs.clone(),
+        _ => Vec.new<(str, Json)>(),
+    }
+}
+
+fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
+    // Boolean schemas: true accepts everything, false nothing.
+    if schema is .Bool(true) { return }
+    if schema is .Bool(false) {
+        errors.push("${path}: value is not allowed here")
+        return
+    }
+    if !(schema is .Obj(_)) {
+        errors.push("${path}: schema must be an object or boolean")
+        return
+    }
+    for pair in schema_pairs(schema) {
+        if !is_supported(pair.0) {
+            errors.push("${path}: unsupported schema keyword: ${pair.0}")
+            return
+        }
+    }
+
+    let type_node = schema.get("type")
+    if type_node is .Some(t) {
+        let node = t
+        let names = Vec.new<str>()
+        match node {
+            .Str(name) => names.push(name.clone()),
+            .Arr(items) => {
+                for item in items {
+                    let name = item.as_str()
+                    if name is .None {
+                        errors.push("${path}: schema type entries must be strings")
+                        return
+                    }
+                    names.push(name ?? "")
+                }
+            },
+            _ => {
+                errors.push("${path}: schema type must be a string or array")
+                return
+            },
+        }
+        let matched = false
+        for name in names {
+            if type_matches(v, name) { matched = true }
+        }
+        if !matched {
+            errors.push("${path}: expected ${std.text.join(names, " or ")}, got ${v.kind()}")
+            return
+        }
+    }
+
+    let const_node = schema.get("const")
+    if const_node is .Some(c) {
+        if !json_equal(v, c) {
+            errors.push("${path}: expected constant ${json_canonical(c)}")
+        }
+    }
+    let enum_node = schema.get("enum")
+    if enum_node is .Some(e) {
+        match e {
+            .Arr(options) => {
+                let found = false
+                for option in options {
+                    if json_equal(v, option) { found = true }
+                }
+                if !found {
+                    errors.push("${path}: value is not one of the allowed enum values")
+                }
+            },
+            _ => errors.push("${path}: schema enum must be an array"),
+        }
+    }
+
+    if v is .Str(s) {
+        let min_node = schema.get("minLength")
+        if min_node is .Some(m) {
+            let limit = m.as_i64() ?? -1
+            if limit < 0 || char_count(s) < limit.to_u64() {
+                errors.push("${path}: string is shorter than minLength ${limit}")
+            }
+        }
+        let max_node = schema.get("maxLength")
+        if max_node is .Some(m) {
+            let limit = m.as_i64() ?? -1
+            if limit < 0 || char_count(s) > limit.to_u64() {
+                errors.push("${path}: string is longer than maxLength ${limit}")
+            }
+        }
+    }
+
+    if v.kind() == "number" {
+        let x = v.as_f64() ?? 0.0
+        let bounds = [
+            ("minimum", false, false),
+            ("maximum", true, false),
+            ("exclusiveMinimum", false, true),
+            ("exclusiveMaximum", true, true),
+        ]
+        for bound in bounds {
+            let node = schema.get(bound.0)
+            if node is .Some(n) {
+                let limit = n.as_f64()
+                if limit is .None {
+                    errors.push("${path}: schema ${bound.0} must be a number")
+                } else {
+                    let lim = limit ?? 0.0
+                    let bad = if bound.1 {
+                        if bound.2 { x >= lim } else { x > lim }
+                    } else {
+                        if bound.2 { x <= lim } else { x < lim }
+                    }
+                    if bad {
+                        errors.push("${path}: number violates ${bound.0} ${json_canonical(n)}")
+                    }
+                }
+            }
+        }
+    }
+
+    match v {
+        .Arr(items) => {
+            let min_node = schema.get("minItems")
+            if min_node is .Some(m) {
+                let limit = m.as_i64() ?? -1
+                if limit < 0 || items.len() < limit.to_u64() {
+                    errors.push("${path}: array has fewer than minItems ${limit}")
+                }
+            }
+            let max_node = schema.get("maxItems")
+            if max_node is .Some(m) {
+                let limit = m.as_i64() ?? -1
+                if limit < 0 || items.len() > limit.to_u64() {
+                    errors.push("${path}: array has more than maxItems ${limit}")
+                }
+            }
+            let items_node = schema.get("items")
+            if items_node is .Some(item_schema) {
+                let i: u64 = 0
+                loop {
+                    if i >= items.len() { break }
+                    validate_at(items[i], item_schema, "${path}[${i}]", mut errors)
+                    i = i + 1
+                }
+            }
+        },
+        .Obj(pairs) => {
+            let min_node = schema.get("minProperties")
+            if min_node is .Some(m) {
+                let limit = m.as_i64() ?? -1
+                if limit < 0 || pairs.len() < limit.to_u64() {
+                    errors.push("${path}: object has fewer than minProperties ${limit}")
+                }
+            }
+            let max_node = schema.get("maxProperties")
+            if max_node is .Some(m) {
+                let limit = m.as_i64() ?? -1
+                if limit < 0 || pairs.len() > limit.to_u64() {
+                    errors.push("${path}: object has more than maxProperties ${limit}")
+                }
+            }
+            let required_node = schema.get("required")
+            if required_node is .Some(r) {
+                match r {
+                    .Arr(names) => {
+                        for name_node in names {
+                            let name = name_node.as_str() ?? ""
+                            if name.is_empty() || v.get(name) is .None {
+                                errors.push("${path}: missing required property: ${name}")
+                            }
+                        }
+                    },
+                    _ => errors.push("${path}: schema required must be an array"),
+                }
+            }
+            let props_node = schema.get("properties")
+            let declared = Vec.new<str>()
+            if props_node is .Some(props) {
+                for pair in schema_pairs(props) {
+                    declared.push(pair.0.clone())
+                    let child = v.get(pair.0)
+                    if child is .Some(c) {
+                        validate_at(c, pair.1, "${path}.${pair.0}", mut errors)
+                    }
+                }
+            }
+            let additional_node = schema.get("additionalProperties")
+            if additional_node is .Some(additional) {
+                for pair in pairs {
+                    if declared.contains(pair.0) { continue }
+                    if additional is .Bool(false) {
+                        errors.push("${path}: additional property is not allowed: ${pair.0}")
+                    } else if !(additional is .Bool(true)) {
+                        validate_at(pair.1, additional, "${path}.${pair.0}", mut errors)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let all_node = schema.get("allOf")
+    if all_node is .Some(all) {
+        match all {
+            .Arr(subs) => {
+                for sub in subs { validate_at(v, sub, path, mut errors) }
+            },
+            _ => errors.push("${path}: schema allOf must be an array"),
+        }
+    }
+    let any_node = schema.get("anyOf")
+    if any_node is .Some(any) {
+        match any {
+            .Arr(subs) => {
+                let passed = false
+                for sub in subs {
+                    let probe = Vec.new<str>()
+                    validate_at(v, sub, path, mut probe)
+                    if probe.is_empty() { passed = true }
+                }
+                if !passed {
+                    errors.push("${path}: value matches none of the anyOf schemas")
+                }
+            },
+            _ => errors.push("${path}: schema anyOf must be an array"),
+        }
+    }
+    let one_node = schema.get("oneOf")
+    if one_node is .Some(one) {
+        match one {
+            .Arr(subs) => {
+                let count: u64 = 0
+                for sub in subs {
+                    let probe = Vec.new<str>()
+                    validate_at(v, sub, path, mut probe)
+                    if probe.is_empty() { count = count + 1 }
+                }
+                if count != 1 {
+                    errors.push("${path}: value matches ${count} oneOf schemas, expected exactly 1")
+                }
+            },
+            _ => errors.push("${path}: schema oneOf must be an array"),
+        }
+    }
+    let not_node = schema.get("not")
+    if not_node is .Some(sub) {
+        let probe = Vec.new<str>()
+        validate_at(v, sub, path, mut probe)
+        if probe.is_empty() {
+            errors.push("${path}: value matches the forbidden not schema")
+        }
+    }
+}
+
+// Validate a parsed value against a parsed schema. All problems are
+// collected with $$-paths, not just the first.
+pub fn validate(v: Json, schema: Json) -> Validation {
+    let errors = Vec.new<str>()
+    validate_at(v, schema, "$$", mut errors)
+    Validation { ok: errors.is_empty(), errors }
+}
+
+// Convenience for raw JSON text on both sides.
+pub fn validate_json(value_json: str, schema_json: str) -> Validation {
+    let value = match json_parse(value_json) {
+        .Ok(v) => v,
+        .Err(m) => return Validation { ok: false, errors: ["value is not valid json: ${m}"] },
+    }
+    let schema = match json_parse(schema_json) {
+        .Ok(v) => v,
+        .Err(m) => return Validation { ok: false, errors: ["schema is not valid json: ${m}"] },
+    }
+    validate(value, schema)
+}
+
+// ---------- schema pinning ----------
+
+pub struct SchemaPin {
+    name: str = "",
+    // Canonical JSON of the pinned schema.
+    canonical: str = "",
+    // SHA-256 hex of `canonical`.
+    digest: str = "",
+}
+
+pub fn pin_schema(name: str, schema: Json) -> SchemaPin {
+    let canonical = json_canonical(schema)
+    SchemaPin { name: name.clone(), canonical: canonical.clone(), digest: sha256_hex(canonical) }
+}
+
+pub fn pin_schema_json(name: str, schema_json: str) -> Result<SchemaPin, str> {
+    let schema = match json_parse(schema_json) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("schema for ${name} is not valid json: ${m}"),
+    }
+    .Ok(pin_schema(name, schema))
+}
+
+// A pin whose stored canonical text no longer hashes to its digest
+// was tampered with or corrupted; refuse it.
+pub fn SchemaPin.intact(pin: SchemaPin) -> bool {
+    !pin.name.is_empty() && sha256_hex(pin.canonical) == pin.digest
+}
+
+pub struct PinReport {
+    ok: bool = true,
+    // Names present now but not pinned.
+    added: Vec<str> = [],
+    // Names pinned but no longer present.
+    removed: Vec<str> = [],
+    // Names present in both whose schema digest changed.
+    changed: Vec<str> = [],
+    // Human-readable problems, including broken pins.
+    errors: Vec<str> = [],
+}
+
+// Compare a freshly advertised (name, schema) set with stored pins.
+// Any difference makes the report not ok; callers should refuse to
+// use the tools until a human reviews and re-pins.
+pub fn verify_pins(pins: Vec<SchemaPin>, current: Vec<(str, Json)>) -> PinReport {
+    let report = PinReport {}
+    let seen = Vec.new<str>()
+    for entry in current {
+        if seen.contains(entry.0) {
+            report.errors.push("duplicate tool name advertised: ${entry.0}")
+            continue
+        }
+        seen.push(entry.0.clone())
+        let found = false
+        for pin in pins {
+            if pin.name == entry.0 {
+                found = true
+                if !pin.intact() {
+                    report.errors.push("stored pin is corrupt for: ${pin.name}")
+                } else if pin_schema(entry.0, entry.1).digest != pin.digest {
+                    report.changed.push(entry.0.clone())
+                }
+            }
+        }
+        if !found { report.added.push(entry.0.clone()) }
+    }
+    for pin in pins {
+        if !seen.contains(pin.name) { report.removed.push(pin.name.clone()) }
+    }
+    report.ok = report.added.is_empty() && report.removed.is_empty()
+        && report.changed.is_empty() && report.errors.is_empty()
+    report
+}
+
+pub fn PinReport.summary(report: PinReport) -> str {
+    if report.ok { return "schema pins ok" }
+    let parts = Vec.new<str>()
+    if !report.added.is_empty() {
+        parts.push("added: ${std.text.join(report.added, ", ")}")
+    }
+    if !report.removed.is_empty() {
+        parts.push("removed: ${std.text.join(report.removed, ", ")}")
+    }
+    if !report.changed.is_empty() {
+        parts.push("changed: ${std.text.join(report.changed, ", ")}")
+    }
+    for e in report.errors { parts.push(e.clone()) }
+    "schema pin mismatch (${std.text.join(parts, "; ")})"
+}

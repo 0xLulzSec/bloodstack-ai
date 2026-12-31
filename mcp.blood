@@ -1,0 +1,590 @@
+namespace bloodstack_ai
+
+// MCP (Model Context Protocol) JSON-RPC client core, plus the
+// approval gate for tool calls.
+//
+// Transport is deliberately not built in: every operation takes a
+// `transport` closure that sends one JSON-RPC message as text and
+// returns the one response message as text ("" for notifications).
+// The caller owns framing and I/O -- newline-delimited stdio to a
+// subprocess, an HTTP POST body, or a mock in tests -- and must
+// return the response matching the request, skipping any server
+// notifications in between. This package performs no network or
+// process I/O itself, which keeps it pure and testable.
+//
+// Safety order in `call_tool` is fixed and fail-closed:
+// initialized -> tool known (unless explicitly allowed unlisted) ->
+// arguments parse as an object -> arguments validate against the
+// advertised input schema -> approval policy -> human approver when
+// required -> only then is the transport touched.
+
+pub fn supported_protocol_versions() -> Vec<str> {
+    ["2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+pub struct ClientConfig {
+    client_name: str = "bloodstack-ai",
+    client_version: str = "0.1.0",
+    protocol_version: str = "2025-06-18",
+    // When false (default), calling a tool the server did not
+    // advertise in tools/list is refused before approval.
+    allow_unlisted_tools: bool = false,
+    max_tools: u64 = 10000,
+    max_pages: u64 = 100,
+}
+
+pub struct Tool {
+    name: str = "",
+    description: str = "",
+    input_schema: Json = .Obj([]),
+    output_schema: Option<Json> = .None,
+    // Canonical JSON of the annotations object, "" when absent.
+    annotations_json: str = "",
+}
+
+pub struct ServerInfo {
+    name: str = "",
+    version: str = "",
+    protocol_version: str = "",
+    // Canonical JSON of the capabilities object, "{}" when absent.
+    capabilities_json: str = "{}",
+    instructions: str = "",
+}
+
+pub struct Client {
+    config: ClientConfig = ClientConfig {},
+    next_id: u64 = 1,
+    initialized: bool = false,
+    server: ServerInfo = ServerInfo {},
+    tools: Vec<Tool> = [],
+    tools_listed: bool = false,
+    pins: Vec<SchemaPin> = [],
+    enforce_pins: bool = false,
+}
+
+pub fn Client.new(config: ClientConfig) -> Client {
+    Client { config: config.clone() }
+}
+
+// A client that refuses a tools/list whose schemas do not match
+// the stored pins exactly (see schema.blood).
+pub fn Client.with_pins(config: ClientConfig, pins: Vec<SchemaPin>) -> Client {
+    Client { config: config.clone(), pins: pins.clone(), enforce_pins: true }
+}
+
+// ---------- approval gate ----------
+
+pub enum Decision {
+    Allow
+    Deny(str)
+    NeedsApproval(str)
+}
+
+pub struct ApprovalPolicy {
+    // "require_approval" (default), "allow_list", "deny_all", or
+    // "allow_all". Unknown modes deny: the gate fails closed.
+    mode: str = "require_approval",
+    // Tools that may run without asking (except under deny_all,
+    // and unless also listed in `deny` or `require`).
+    allow: Vec<str> = [],
+    // Tools that never run. Wins over everything else.
+    deny: Vec<str> = [],
+    // Tools that always need a human yes, even under allow_all.
+    require: Vec<str> = [],
+}
+
+pub fn policy_require_approval() -> ApprovalPolicy {
+    ApprovalPolicy { mode: "require_approval" }
+}
+
+pub fn policy_allow_list(names: Vec<str>) -> ApprovalPolicy {
+    ApprovalPolicy { mode: "allow_list", allow: names.clone() }
+}
+
+pub fn policy_deny_all() -> ApprovalPolicy {
+    ApprovalPolicy { mode: "deny_all" }
+}
+
+// No human in the loop. Only for tools you would run unattended;
+// `deny` and `require` lists on the returned policy still apply if
+// you add them.
+pub fn policy_allow_all() -> ApprovalPolicy {
+    ApprovalPolicy { mode: "allow_all" }
+}
+
+pub fn ApprovalPolicy.decide(policy: ApprovalPolicy, tool_name: str) -> Decision {
+    if policy.deny.contains(tool_name) {
+        return .Deny("${tool_name} is on the deny list")
+    }
+    if policy.mode == "deny_all" {
+        return .Deny("approval policy denies every tool call")
+    }
+    if policy.require.contains(tool_name) {
+        return .NeedsApproval("${tool_name} always requires approval")
+    }
+    if policy.mode == "allow_all" { return .Allow }
+    if policy.mode == "allow_list" {
+        if policy.allow.contains(tool_name) { return .Allow }
+        return .Deny("${tool_name} is not on the allow list")
+    }
+    if policy.mode == "require_approval" {
+        if policy.allow.contains(tool_name) { return .Allow }
+        return .NeedsApproval("${tool_name} requires approval")
+    }
+    .Deny("unknown approval policy mode: ${policy.mode}")
+}
+
+pub struct ApprovalRequest {
+    tool_name: str = "",
+    description: str = "",
+    // Canonical JSON of the exact arguments that would be sent.
+    arguments_json: str = "{}",
+    // SHA-256 of arguments_json: show this to the approver so a
+    // yes is bound to these arguments, not to the tool in general.
+    arguments_digest: str = "",
+    // SHA-256 of the tool's canonical input schema, "" if unlisted.
+    schema_digest: str = "",
+}
+
+// ---------- JSON-RPC envelope ----------
+
+pub fn build_request(id: u64, method: str, params: Json) -> str {
+    json_canonical(json_obj([
+        ("jsonrpc", json_str("2.0")),
+        ("id", json_u64(id)),
+        ("method", json_str(method)),
+        ("params", params.clone()),
+    ]))
+}
+
+pub fn build_notification(method: str, params: Json) -> str {
+    json_canonical(json_obj([
+        ("jsonrpc", json_str("2.0")),
+        ("method", json_str(method)),
+        ("params", params.clone()),
+    ]))
+}
+
+// Parse and check one JSON-RPC response. Returns the `result`
+// value; a JSON-RPC `error` object becomes an Err carrying its
+// code and message. Id mismatch, wrong version, and result+error
+// together are all refused.
+pub fn parse_response(text: str, expected_id: u64) -> Result<Json, str> {
+    if text.trim().is_empty() {
+        return .Err("transport returned an empty response")
+    }
+    let root = match json_parse(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("response is not valid json: ${m}"),
+    }
+    if !(root is .Obj(_)) { return .Err("response must be a json object") }
+    let version = root.get("jsonrpc")
+    if version is .None || ((version ?? Json.Null).as_str() ?? "") != "2.0" {
+        return .Err("response jsonrpc version is not 2.0")
+    }
+    let id_node = root.get("id")
+    if id_node is .None { return .Err("response has no id") }
+    let id = (id_node ?? Json.Null).as_i64()
+    if id is .None || (id ?? -1) != expected_id.to_i64() {
+        return .Err("response id does not match request id ${expected_id}")
+    }
+    let result = root.get("result")
+    let error = root.get("error")
+    if result is .Some(_) && error is .Some(_) {
+        return .Err("response has both result and error")
+    }
+    if error is .Some(e) {
+        let code = e.get("code")
+        let message = e.get("message")
+        let code_text = if code is .Some(c) { json_canonical(c) } else { "?" }
+        let message_text = if message is .Some(m) { m.as_str() ?? "" } else { "" }
+        return .Err("rpc error ${code_text}: ${message_text}")
+    }
+    if result is .None { return .Err("response has neither result nor error") }
+    .Ok(result ?? Json.Null)
+}
+
+fn Client.request(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+    method: str,
+    params: Json,
+) -> Result<Json, str> {
+    let id = c.next_id
+    c.next_id = c.next_id + 1
+    let wire = build_request(id, method, params)
+    let reply = match transport(wire) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("transport failed for ${method}: ${m}"),
+    }
+    parse_response(reply, id)
+}
+
+fn Client.notify(
+    c: Client,
+    transport: (str) -> Result<str, str>,
+    method: str,
+    params: Json,
+) -> Result<(), str> {
+    let wire = build_notification(method, params)
+    match transport(wire) {
+        .Ok(_) => .Ok(()),
+        .Err(m) => .Err("transport failed for ${method}: ${m}"),
+    }
+}
+
+fn Client.require_initialized(c: Client) -> Result<(), str> {
+    if c.initialized { .Ok(()) } else { .Err("mcp client is not initialized") }
+}
+
+// ---------- MCP operations ----------
+
+// initialize handshake: negotiate the protocol version, record the
+// server identity and capabilities, then send
+// notifications/initialized. A server answering with a protocol
+// version outside `supported_protocol_versions()` is refused.
+pub fn Client.initialize(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+) -> Result<ServerInfo, str> {
+    if c.initialized { return .Err("mcp client is already initialized") }
+    if !supported_protocol_versions().contains(c.config.protocol_version) {
+        return .Err("unsupported protocol version requested: ${c.config.protocol_version}")
+    }
+    let params = json_obj([
+        ("protocolVersion", json_str(c.config.protocol_version)),
+        ("capabilities", json_obj([])),
+        ("clientInfo", json_obj([
+            ("name", json_str(c.config.client_name)),
+            ("version", json_str(c.config.client_version)),
+        ])),
+    ])
+    let result = match c.request(transport, "initialize", params) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let version_node = result.get("protocolVersion")
+    if version_node is .None {
+        return .Err("initialize result has no protocolVersion")
+    }
+    let version = (version_node ?? Json.Null).as_str() ?? ""
+    if !supported_protocol_versions().contains(version) {
+        return .Err("server chose unsupported protocol version: ${version}")
+    }
+    let info = ServerInfo { protocol_version: version }
+    let server_node = result.get("serverInfo")
+    if server_node is .Some(s) {
+        let name_node = s.get("name")
+        if name_node is .Some(n) { info.name = n.as_str() ?? "" }
+        let version_node2 = s.get("version")
+        if version_node2 is .Some(n) { info.version = n.as_str() ?? "" }
+    }
+    let caps_node = result.get("capabilities")
+    if caps_node is .Some(caps) {
+        info.capabilities_json = json_canonical(caps)
+    }
+    let instructions_node = result.get("instructions")
+    if instructions_node is .Some(n) {
+        info.instructions = n.as_str() ?? ""
+    }
+    match c.notify(transport, "notifications/initialized", json_obj([])) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    c.server = info.clone()
+    c.initialized = true
+    .Ok(info)
+}
+
+pub fn Client.ping(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+) -> Result<(), str> {
+    match c.require_initialized() {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    match c.request(transport, "ping", json_obj([])) {
+        .Ok(_) => .Ok(()),
+        .Err(m) => .Err(m),
+    }
+}
+
+fn parse_tool(node: Json) -> Result<Tool, str> {
+    let name_node = node.get("name")
+    if name_node is .None { return .Err("advertised tool has no name") }
+    let name = (name_node ?? Json.Null).as_str() ?? ""
+    if name.is_empty() { return .Err("advertised tool has an empty name") }
+    let schema_node = node.get("inputSchema")
+    if schema_node is .None {
+        return .Err("tool ${name} has no inputSchema")
+    }
+    let schema = schema_node ?? Json.Null
+    if !(schema is .Obj(_)) {
+        return .Err("tool ${name} inputSchema must be an object")
+    }
+    let tool = Tool { name: name.clone(), input_schema: schema }
+    let description_node = node.get("description")
+    if description_node is .Some(d) {
+        tool.description = d.as_str() ?? ""
+    }
+    let output_node = node.get("outputSchema")
+    if output_node is .Some(o) {
+        if !(o is .Obj(_)) {
+            return .Err("tool ${name} outputSchema must be an object")
+        }
+        tool.output_schema = .Some(o)
+    }
+    let annotations_node = node.get("annotations")
+    if annotations_node is .Some(a) {
+        tool.annotations_json = json_canonical(a)
+    }
+    .Ok(tool)
+}
+
+// tools/list with cursor pagination. Duplicate names, missing
+// schemas, repeated cursors, and runaway pagination are refused.
+// When pins are enforced, a mismatch refuses the whole list and
+// leaves any previously accepted tools untouched.
+pub fn Client.list_tools(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+) -> Result<Vec<Tool>, str> {
+    match c.require_initialized() {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let collected = Vec.new<Tool>()
+    let cursor = ""
+    let pages: u64 = 0
+    loop {
+        if pages >= c.config.max_pages {
+            return .Err("tools/list exceeded ${c.config.max_pages} pages")
+        }
+        pages = pages + 1
+        let params = if cursor.is_empty() {
+            json_obj([])
+        } else {
+            json_obj([("cursor", json_str(cursor))])
+        }
+        let result = match c.request(transport, "tools/list", params) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let tools_node = result.get("tools")
+        if tools_node is .None {
+            return .Err("tools/list result has no tools array")
+        }
+        match tools_node ?? Json.Null {
+            .Arr(items) => {
+                for item in items {
+                    let tool = match parse_tool(item) {
+                        .Ok(t) => t,
+                        .Err(m) => return .Err(m),
+                    }
+                    for existing in collected {
+                        if existing.name == tool.name {
+                            return .Err("server advertised duplicate tool: ${tool.name}")
+                        }
+                    }
+                    collected.push(tool)
+                    if collected.len() > c.config.max_tools {
+                        return .Err("tools/list exceeded ${c.config.max_tools} tools")
+                    }
+                }
+            },
+            _ => return .Err("tools/list tools must be an array"),
+        }
+        let next_node = result.get("nextCursor")
+        if next_node is .None { break }
+        let next = (next_node ?? Json.Null).as_str() ?? ""
+        if next.is_empty() { break }
+        if next == cursor {
+            return .Err("tools/list repeated its cursor")
+        }
+        cursor = next
+    }
+    if c.enforce_pins {
+        let current = Vec.new<(str, Json)>()
+        for tool in collected {
+            current.push((tool.name.clone(), tool.input_schema.clone()))
+        }
+        let report = verify_pins(c.pins, current)
+        if !report.ok {
+            return .Err(report.summary())
+        }
+    }
+    c.tools = collected.clone()
+    c.tools_listed = true
+    .Ok(collected)
+}
+
+// Pin the currently listed tools and enforce the pins on every
+// later list_tools. Persist the returned pins wherever you keep
+// configuration; feed them back via Client.with_pins.
+pub fn Client.pin_current_tools(mut c: Client) -> Result<Vec<SchemaPin>, str> {
+    if !c.tools_listed {
+        return .Err("list tools before pinning them")
+    }
+    let pins = Vec.new<SchemaPin>()
+    for tool in c.tools {
+        pins.push(pin_schema(tool.name, tool.input_schema))
+    }
+    c.pins = pins.clone()
+    c.enforce_pins = true
+    .Ok(pins)
+}
+
+pub fn Client.find_tool(c: Client, name: str) -> Option<Tool> {
+    for tool in c.tools {
+        if tool.name == name { return .Some(tool.clone()) }
+    }
+    .None
+}
+
+pub struct ToolResult {
+    // True when the server reported a tool-level error. That is a
+    // normal result for the model to see, not a client failure.
+    is_error: bool = false,
+    // Text content parts joined with newlines.
+    text: str = "",
+    // Canonical JSON of the content array.
+    content_json: str = "[]",
+    // Canonical JSON of structuredContent, "" when absent.
+    structured_json: str = "",
+    // Canonical JSON of the whole result object.
+    raw_json: str = "{}",
+}
+
+// tools/call behind schema validation and the approval gate.
+// `approver` is consulted only when the policy requires approval;
+// pass `{ _req => false }` to refuse anything not pre-allowed.
+pub fn Client.call_tool(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+    policy: ApprovalPolicy,
+    name: str,
+    arguments_json: str,
+    approver: (ApprovalRequest) -> bool,
+) -> Result<ToolResult, str> {
+    match c.require_initialized() {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    if name.is_empty() { return .Err("tool name is empty") }
+    let args = match json_parse(arguments_json) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("tool arguments are not valid json: ${m}"),
+    }
+    if !(args is .Obj(_)) {
+        return .Err("tool arguments must be a json object")
+    }
+    let tool_node = c.find_tool(name)
+    let description = ""
+    let schema_digest = ""
+    if tool_node is .Some(tool) {
+        description = tool.description.clone()
+        schema_digest = pin_schema(tool.name, tool.input_schema).digest
+        let check = validate(args, tool.input_schema)
+        if !check.ok {
+            return .Err(
+                "arguments for ${name} fail its input schema: ${std.text.join(check.errors, "; ")}",
+            )
+        }
+    } else if !c.config.allow_unlisted_tools {
+        return .Err("unknown tool (not in tools/list): ${name}")
+    }
+    let canonical_args = json_canonical(args)
+    let request = ApprovalRequest {
+        tool_name: name.clone(),
+        description,
+        arguments_json: canonical_args.clone(),
+        arguments_digest: sha256_hex(canonical_args),
+        schema_digest,
+    }
+    match policy.decide(name) {
+        .Allow => {},
+        .Deny(reason) => return .Err("tool call denied by approval policy: ${reason}"),
+        .NeedsApproval(_) => {
+            if !approver(request) {
+                return .Err("tool call not approved: ${name}")
+            }
+        },
+    }
+    let params = json_obj([
+        ("name", json_str(name)),
+        ("arguments", args),
+    ])
+    let result = match c.request(transport, "tools/call", params) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let content_node = result.get("content")
+    if content_node is .None {
+        return .Err("tools/call result has no content array")
+    }
+    let content = content_node ?? Json.Null
+    if !(content is .Arr(_)) {
+        return .Err("tools/call content must be an array")
+    }
+    let texts = Vec.new<str>()
+    match content {
+        .Arr(items) => {
+            for item in items {
+                let type_node = item.get("type")
+                let kind = if type_node is .Some(t) { t.as_str() ?? "" } else { "" }
+                if kind == "text" {
+                    let text_node = item.get("text")
+                    if text_node is .Some(t) {
+                        texts.push(t.as_str() ?? "")
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    let out = ToolResult {
+        text: std.text.join(texts, "\n"),
+        content_json: json_canonical(content),
+        raw_json: json_canonical(result),
+    }
+    let error_node = result.get("isError")
+    if error_node is .Some(e) {
+        out.is_error = e.as_bool() ?? false
+    }
+    let structured_node = result.get("structuredContent")
+    if structured_node is .Some(s) {
+        out.structured_json = json_canonical(s)
+    }
+    .Ok(out)
+}
+
+// ---------- mock transport (tests and demos) ----------
+
+// Scripted transport: each route is (needle, response); the first
+// route whose needle appears in the request wins. Every request is
+// recorded, so tests can assert exactly what would have been sent
+// -- including that a denied tool call sent nothing.
+pub struct MockServer {
+    routes: Vec<(str, str)> = [],
+    requests: Vec<str> = [],
+    // When non-empty, every send fails with this message.
+    fail_with: str = "",
+}
+
+pub fn MockServer.new(routes: Vec<(str, str)>) -> MockServer {
+    MockServer { routes: routes.clone() }
+}
+
+pub fn MockServer.handle(mut m: MockServer, request: str) -> Result<str, str> {
+    m.requests.push(request.clone())
+    if !m.fail_with.is_empty() {
+        return .Err(m.fail_with.clone())
+    }
+    for route in m.routes {
+        if request.contains(route.0) {
+            return .Ok(route.1.clone())
+        }
+    }
+    .Err("mock transport: no route matched request: ${request}")
+}
