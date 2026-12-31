@@ -112,10 +112,7 @@ unapproved, unknown, or schema-invalid call sends nothing.
 would run unattended). Precedence: `deny` list wins over
 everything, then `deny_all`, then `require` (always ask, even under
 `allow_all`), then the mode; `allow` exempts tools from asking
-under `require_approval`. Unknown modes deny. Name lists are capped
-at 10000 valid tool names and scoped rules at 256 with capped
-pointer/prefix/host/digest fields (`validate_policy` refuses,
-`decide` denies oversized policies even without validation).
+under `require_approval`. Unknown modes deny.
 
 When approval is required, your approver closure receives an
 `ApprovalRequest { tool_name, description, arguments_json,
@@ -148,9 +145,15 @@ let client = bloodstack_ai.Client.with_pins(config, pins)
 client.list_tools(transport)  // Err on added/removed/changed schemas
 ```
 
-A `SchemaPin` is the SHA-256 of the schema's canonical JSON (keys
-sorted, minimal escapes, no whitespace; number lexemes preserved,
-so `1` and `1.0` pin differently). `verify_pins(pins, current)`
+A `SchemaPin` digest is a domain-separated SHA-256 binding the pin
+name to the schema's canonical JSON (keys sorted, minimal escapes,
+no whitespace; number lexemes preserved, so `1` and `1.0` pin
+differently). Renaming a stored pin does not verify; legacy pins
+whose digest covered the canonical text alone must be re-pinned
+after human review. `json_canonical_checked` refuses constructed
+invalid/non-finite numbers for wire/pin/digest use, and
+`build_request`/`build_notification` return `""` for such params
+instead of emitting injectable text. `verify_pins(pins, current)`
 reports `added` / `removed` / `changed` names, and a pin whose
 stored text no longer hashes to its digest is refused as corrupt.
 When pins are enforced and a list mismatches, the whole list is
@@ -171,11 +174,7 @@ misplaced parts (tool results outside tool turns, blank ids,
 non-object arguments) before a provider rejects them opaquely.
 `messages_to_json` / `messages_from_json` round-trip this package's
 own neutral JSON shape (role + typed parts); it is not any
-provider's wire format. Conversations are capped at 1000 messages,
-256 parts per message, 256 KiB per text part, 256-byte tool-call
-ids, 8 KiB https image URLs (data URIs keep their 5 MiB cap), and
-8 MiB per message/conversation; oversized input fails validation,
-import, and serialization closed. `Usage { input_tokens, output_tokens }`
+provider's wire format. `Usage { input_tokens, output_tokens }`
 adds up token accounting across calls.
 
 ## Eval harness
@@ -221,9 +220,7 @@ recursing without bound. `sha256_hex` is the digest helper.
 first needle found in the request wins, every request is recorded
 in `mock.requests`, and `mock.fail_with` makes every send fail.
 That is how this package's own tests assert that a denied call sent
-nothing. Routes (1000), needles (1024 bytes, never empty),
-responses/requests (1 MiB), and the recorded log (10000) are
-capped; oversized input is refused, not recorded or scanned.
+nothing.
 
 
 ## Security model (AI/MCP boundary)
@@ -244,9 +241,7 @@ capped; oversized input is refused, not recorded or scanned.
 - **Scoped pre-approval**: `policy_scoped_allow([scoped_allow_path(
   "read_file", "/path", "/data/"), scoped_allow_host(...)])`
   constrains arguments by JSON pointer, path prefix (traversal
-  refused), host (https, default port, no userinfo -- anything
-  else downgrades to fresh approval), byte cap, and optional
-  descriptor-digest binding;
+  refused), host, byte cap, and optional descriptor-digest binding;
   policies also carry `expires_at_ms` and `max_calls` (enforced via
   `call_tool_at` with a clock + nonce; nonce replay is refused).
   Remembered `(policy, tool)` usage entries are capped
@@ -275,12 +270,7 @@ capped; oversized input is refused, not recorded or scanned.
   percent-encoded, so no field can forge or re-form a delimiter
   marker against the header's own closing `>>>`. Content items, `isError`, and `structuredContent`
   (validated against `outputSchema`) are parsed strictly
-  fail-closed, with text/item caps: embedded `resource` cannot
-  bypass the `resource_link` public-https rule, mime types are
-  single tokens (no `image/svg+xml`), base64 is canonical, and
-  display fields are capped and control/bidi-free. A response
-  carrying `method`/`params` (server-request hybrid) or a batch
-  array never satisfies a pending id. A transport failure or deadline
+  fail-closed, with text/item caps. A transport failure or deadline
   overrun on `tools/call` is *outcome unknown*: retries block until
   `acknowledge_outcome_unknown()`. Each call carries an
   idempotency key in `_meta`. `notify_tools_list_changed()` blocks
@@ -297,10 +287,7 @@ capped; oversized input is refused, not recorded or scanned.
   user data. `messages_from_json_trusted` preserves roles and
   validates whole-conversation integrity (system only at start,
   unique call ids, no orphan/duplicate results). Image URLs must be
-  https on a public host (same strict URI judgement as
-  `resource_link`, path controls included) or a capped
-  `data:image/...;base64` URI; untrusted imports lose their
-  speaker `name`, and tool-call ids carry no controls;
+  https on a public host or a capped `data:image/...;base64` URI;
   serialization fails hard on corrupt tool-call arguments.
 
 ## Limits
@@ -315,18 +302,16 @@ capped; oversized input is refused, not recorded or scanned.
   your transport (call `notify_tools_list_changed()` for
   `tools/list_changed`); the client expects exactly the matching
   response back.
+- SSRF host checks are lexical/canonical-binary only: this package
+  does no DNS resolution, so a public name that resolves (or
+  rebinds) to a private address, and symlinks under a scoped path
+  prefix, remain the fetching/opening caller's responsibility to
+  pin and check at use time.
 - MCP surface is `initialize`, `ping`, `tools/list`, `tools/call`.
   Resources, prompts, sampling, and elicitation are not implemented.
 - Schema validation is the documented subset above and fails closed
   outside it; resolve `$ref`s before handing schemas to this
   package.
-- No fetcher: a `resource_link`/image URI is judged as a string
-  (public https, no internal namespace or embedded private
-  address). Whoever fetches it must run every hop through
-  `fetcher_hop_ok` / `valid_redirect_hop` with the addresses
-  actually resolved, then connect to a validated address
-  (original host as SNI/Host) without re-resolving -- that is
-  the DNS-rebinding/redirect contract.
 - Tool result text extraction covers `text` content parts; known
   non-text parts (`image`, `audio`, `resource_link`, `resource`) are
   shape-checked and preserved in `content_json` / `raw_json`;
@@ -335,7 +320,7 @@ capped; oversized input is refused, not recorded or scanned.
 ## Tests
 
 ```bash
-blood test --release   # 116 tests: unit, 16 seeded fuzz properties, regressions
+blood test --release   # 91 tests: unit, 16 seeded fuzz properties, regressions
 blood test --release -k fuzz --seeds 0:512   # wider fuzz seed sweep
 cd examples && blood run    # demo: mock server, pinned tool, approved call, eval
 ```

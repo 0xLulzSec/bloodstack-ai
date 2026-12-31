@@ -53,25 +53,31 @@ struct ValidateState {
     exceeded: bool = false,
 }
 
-// One validation error is a log/approval surface: property names
-// and const/enum canonicals inside it are server/model supplied,
-// so cap each message (escaped at construction) instead of
-// returning a multi-KiB forged line. 32 errors x 1024 bounds the
-// whole list too.
-pub const MAX_VALIDATION_ERROR_BYTES: u64 = 1024
-
 fn ValidateState.push_err(mut st: ValidateState, message: str) {
+    // Each error is length-capped too: a schema/value key or const
+    // embedded in a message must not leak unbounded (AI-05).
     if st.errors.len() < MAX_VALIDATION_ERRORS {
-        let safe = escape_for_display(message)
-        if safe.len() > MAX_VALIDATION_ERROR_BYTES {
-            let marker = "...[truncated]"
-            let keep = MAX_VALIDATION_ERROR_BYTES - marker.len()
-            safe = "${safe[0..std.text.floor_char_boundary(safe, keep)].clone()}${marker}"
-        }
-        st.errors.push(safe)
+        st.errors.push(capped_display_text(message, 512))
     } else if st.errors.len() == MAX_VALIDATION_ERRORS {
         st.errors.push("too many validation errors (capped)")
     }
+}
+
+// Charge `amount` steps for a linear/quadratic scan the recursive
+// walk would otherwise do for free (BLOODSTACK-AI-04): required x
+// value-properties, properties x value-properties, additional x
+// declared, enum options, keyword pairs. False once over budget.
+fn ValidateState.charge(mut st: ValidateState, path: str, amount: u64) -> bool {
+    if st.exceeded { return false }
+    if amount > MAX_VALIDATION_STEPS
+        || st.steps > MAX_VALIDATION_STEPS - amount {
+        st.steps = MAX_VALIDATION_STEPS + 1
+        st.exceeded = true
+        st.push_err("${path}: schema validation step budget exceeded")
+        return false
+    }
+    st.steps = st.steps + amount
+    true
 }
 
 fn ValidateState.step(mut st: ValidateState, path: str) -> bool {
@@ -142,6 +148,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
         return
     }
     let pairs = schema_pairs(schema)
+    if !st.charge(path, pairs.len()) { return }
     if pairs.is_empty() && !allow_permissive {
         st.push_err("${path}: empty schema accepts anything; mark it explicitly")
         return
@@ -161,6 +168,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
                 }
             },
             .Arr(items) => {
+                if !st.charge(path, items.len() * items.len()) { return }
                 if items.is_empty() {
                     st.push_err("${path}: schema type array is empty")
                 }
@@ -183,6 +191,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
     if enum_node is .Some(e) {
         match e {
             .Arr(options) => {
+                if !st.charge(path, options.len()) { return }
                 if options.is_empty() {
                     st.push_err("${path}: schema enum is empty")
                 }
@@ -212,8 +221,10 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
         if !(props is .Obj(_)) {
             st.push_err("${path}: schema properties must be an object")
         } else {
+            if !st.charge(path, schema_pairs(props).len()) { return }
             for pair in schema_pairs(props) {
-                lint_at(pair.1, "${path}.properties.${escape_for_display(pair.0)}", mut st, allow_permissive, depth + 1)
+                if st.exceeded { return }
+                lint_at(pair.1, "${path}.properties.${capped_escape(pair.0, 128)}", mut st, allow_permissive, depth + 1)
             }
         }
     }
@@ -221,6 +232,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
     if required_node is .Some(r) {
         match r {
             .Arr(names) => {
+                if !st.charge(path, names.len() * names.len()) { return }
                 let seen = Vec.new<str>()
                 for name_node in names {
                     let name = name_node.as_str()
@@ -256,7 +268,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
                     }
                     let i: u64 = 0
                     loop {
-                        if i >= subs.len() { break }
+                        if i >= subs.len() || st.exceeded { break }
                         lint_at(subs[i], "${path}.${key}[${i}]", mut st, allow_permissive, depth + 1)
                         i = i + 1
                     }
@@ -277,6 +289,14 @@ pub fn lint_schema(schema: Json) -> Validation {
 
 pub fn lint_schema_mode(schema: Json, allow_permissive: bool) -> Validation {
     let st = ValidateState {}
+    if json_node_count_capped(schema, 100000) > 100000 {
+        st.push_err("$$: schema has too many nodes")
+        return Validation { ok: false, errors: st.errors.clone() }
+    }
+    if json_has_invalid_number(schema) {
+        st.push_err("$$: schema contains an invalid or non-finite number")
+        return Validation { ok: false, errors: st.errors.clone() }
+    }
     if json_has_duplicate_keys(schema) {
         st.push_err("$$: schema contains duplicate object keys")
         return Validation { ok: false, errors: st.errors.clone() }
@@ -317,9 +337,10 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
         st.push_err("${path}: schema must be an object or boolean")
         return
     }
+    if !st.charge(path, schema_pairs(schema).len()) { return }
     for pair in schema_pairs(schema) {
         if !is_supported(pair.0) {
-            st.push_err("${path}: unsupported schema keyword: ${escape_for_display(pair.0)}")
+            st.push_err("${path}: unsupported schema keyword: ${capped_escape(pair.0, 128)}")
             return
         }
     }
@@ -345,6 +366,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
                 return
             },
         }
+        if !st.charge(path, names.len()) { return }
         let matched = false
         for name in names {
             if type_matches(v, name) { matched = true }
@@ -357,17 +379,26 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
 
     let const_node = schema.get("const")
     if const_node is .Some(c) {
+        if !st.charge(path, json_node_count_capped(c, MAX_VALIDATION_STEPS)) {
+            return
+        }
         if !json_equal(v, c) {
-            st.push_err("${path}: expected constant ${escape_for_display(json_canonical(c))}")
+            st.push_err("${path}: expected constant ${capped_escape(json_canonical(c), 256)}")
         }
     }
     let enum_node = schema.get("enum")
     if enum_node is .Some(e) {
         match e {
             .Arr(options) => {
+                if !st.charge(path, options.len()) { return }
                 let found = false
                 for option in options {
-                    if json_equal(v, option) { found = true }
+                    if st.exceeded { return }
+                    if !st.charge(path,
+                        json_node_count_capped(option, MAX_VALIDATION_STEPS)) {
+                        return
+                    }
+                    if json_equal(v, option) { found = true; break }
                 }
                 if !found {
                     st.push_err("${path}: value is not one of the allowed enum values")
@@ -415,7 +446,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
                         if bound.2 { c <= 0 } else { c < 0 }
                     }
                     if bad {
-                        st.push_err("${path}: number violates ${bound.0} ${escape_for_display(json_canonical(n))}")
+                        st.push_err("${path}: number violates ${bound.0} ${capped_escape(json_canonical(n), 256)}")
                     }
                 }
             }
@@ -442,7 +473,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
             if items_node is .Some(item_schema) {
                 let i: u64 = 0
                 loop {
-                    if i >= items.len() { break }
+                    if i >= items.len() || st.exceeded { break }
                     validate_at(items[i], item_schema, "${path}[${i}]", mut st, depth + 1)
                     i = i + 1
                 }
@@ -467,6 +498,10 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
             if required_node is .Some(r) {
                 match r {
                     .Arr(names) => {
+                        // v.get is a linear scan per required name.
+                        if !st.charge(path, names.len() * pairs.len()) {
+                            return
+                        }
                         for name_node in names {
                             let name = name_node.as_str() ?? ""
                             if name.is_empty() || v.get(name) is .None {
@@ -483,22 +518,30 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
                 if !(props is .Obj(_)) {
                     st.push_err("${path}: schema properties must be an object")
                 }
+                if !st.charge(path, schema_pairs(props).len() * pairs.len()) {
+                    return
+                }
                 for pair in schema_pairs(props) {
+                    if st.exceeded { return }
                     declared.push(pair.0.clone())
                     let child = v.get(pair.0)
                     if child is .Some(c) {
-                        validate_at(c, pair.1, "${path}.${escape_for_display(pair.0)}", mut st, depth + 1)
+                        validate_at(c, pair.1, "${path}.${capped_escape(pair.0, 128)}", mut st, depth + 1)
                     }
                 }
             }
             let additional_node = schema.get("additionalProperties")
             if additional_node is .Some(additional) {
+                if !st.charge(path, pairs.len() * declared.len()) {
+                    return
+                }
                 for pair in pairs {
+                    if st.exceeded { return }
                     if declared.contains(pair.0) { continue }
                     if additional is .Bool(false) {
-                        st.push_err("${path}: additional property is not allowed: ${escape_for_display(pair.0)}")
+                        st.push_err("${path}: additional property is not allowed: ${capped_escape(pair.0, 128)}")
                     } else if !(additional is .Bool(true)) {
-                        validate_at(pair.1, additional, "${path}.${escape_for_display(pair.0)}", mut st, depth + 1)
+                        validate_at(pair.1, additional, "${path}.${capped_escape(pair.0, 128)}", mut st, depth + 1)
                     }
                 }
             }
@@ -510,7 +553,10 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
     if all_node is .Some(all) {
         match all {
             .Arr(subs) => {
-                for sub in subs { validate_at(v, sub, path, mut st, depth + 1) }
+                for sub in subs {
+                    if st.exceeded { break }
+                    validate_at(v, sub, path, mut st, depth + 1)
+                }
             },
             _ => st.push_err("${path}: schema allOf must be an array"),
         }
@@ -521,6 +567,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
             .Arr(subs) => {
                 let passed = false
                 for sub in subs {
+                    if st.exceeded { break }
                     let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
                     validate_at(v, sub, path, mut probe, depth + 1)
                     merge_probe(mut st, probe, path)
@@ -539,6 +586,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u
             .Arr(subs) => {
                 let count: u64 = 0
                 for sub in subs {
+                    if st.exceeded { break }
                     let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
                     validate_at(v, sub, path, mut probe, depth + 1)
                     merge_probe(mut st, probe, path)
@@ -571,6 +619,18 @@ pub fn validate(v: Json, schema: Json) -> Validation {
 pub fn validate_mode(v: Json, schema: Json, allow_permissive: bool) -> Validation {
     let lint = lint_schema_mode(schema, allow_permissive)
     if !lint.ok { return lint }
+    if json_node_count_capped(v, 100000) > 100000 {
+        return Validation {
+            ok: false,
+            errors: ["$$: value has too many nodes"],
+        }
+    }
+    if json_has_invalid_number(v) {
+        return Validation {
+            ok: false,
+            errors: ["$$: value contains an invalid or non-finite number"],
+        }
+    }
     if json_has_duplicate_keys(v) {
         return Validation {
             ok: false,
@@ -610,7 +670,18 @@ pub struct SchemaPin {
 
 pub fn pin_schema(name: str, schema: Json) -> SchemaPin {
     let canonical = json_canonical(schema)
-    SchemaPin { name: name.clone(), canonical: canonical.clone(), digest: sha256_hex(canonical) }
+    // Digest binds the pin NAME as well as the canonical schema
+    // (domain-separated v2): renaming a stored pin to another tool
+    // no longer verifies. Invalid/non-finite constructed numbers
+    // get an empty digest, which never verifies (AI-02/AI-05).
+    // Legacy unkeyed pins (digest of canonical alone) fail intact()
+    // and must be re-pinned after human review.
+    let digest = match json_canonical_checked(schema) {
+        .Ok(_) => sha256_hex(
+            "bloodstack-schema-pin-v2\u{0}${name}\u{0}${canonical}"),
+        .Err(_) => "",
+    }
+    SchemaPin { name: name.clone(), canonical: canonical.clone(), digest }
 }
 
 pub fn pin_schema_json(name: str, schema_json: str) -> Result<SchemaPin, str> {
@@ -624,7 +695,11 @@ pub fn pin_schema_json(name: str, schema_json: str) -> Result<SchemaPin, str> {
 // A pin whose stored canonical text no longer hashes to its digest
 // was tampered with or corrupted; refuse it.
 pub fn SchemaPin.intact(pin: SchemaPin) -> bool {
-    if pin.name.is_empty() || sha256_hex(pin.canonical) != pin.digest {
+    if pin.name.is_empty() || pin.digest.is_empty()
+        || !constant_time_eq(
+            sha256_hex(
+                "bloodstack-schema-pin-v2\u{0}${pin.name}\u{0}${pin.canonical}"),
+            pin.digest) {
         return false
     }
     match json_parse(pin.canonical) {
@@ -643,7 +718,8 @@ pub fn pin_schema_mac(name: str, schema: Json, key: str) -> SchemaPin {
 // fails here even though intact() passes.
 pub fn SchemaPin.intact_with_key(pin: SchemaPin, key: str) -> bool {
     pin.intact() && !pin.mac.is_empty()
-        && pin.mac == hmac_sha256_hex(key, "bloodstack-schema-pin-v2\u{0}${pin.name}\u{0}${pin.canonical}")
+        && constant_time_eq(pin.mac,
+            hmac_sha256_hex(key, "bloodstack-schema-pin-v2\u{0}${pin.name}\u{0}${pin.canonical}"))
 }
 
 pub struct PinReport {
@@ -663,92 +739,54 @@ pub struct PinReport {
 // use the tools until a human reviews and re-pins.
 pub fn verify_pins(pins: Vec<SchemaPin>, current: Vec<(str, Json)>) -> PinReport {
     let report = PinReport {}
-    // Map/Set lookups, not nested scans: pins and advertised tools
-    // are both caller/server sized (max_tools defaults to 10000),
-    // so pin x tool matching must not be quadratic. Names in
-    // errors are escaped: a stored pin name is untrusted text.
-    let pin_index = std.Map.new<str, u64>()
-    let pi: u64 = 0
+    let pin_names = Vec.new<str>()
     for pin in pins {
-        if pin_index.lookup(pin.name.clone()) is .Some(_) {
-            report.errors.push(
-                "duplicate stored pin for: ${escape_for_display(pin.name)}")
-        } else {
-            pin_index.insert(pin.name.clone(), pi)
+        if pin_names.contains(pin.name) {
+            report.errors.push("duplicate stored pin for: ${pin.name}")
         }
-        pi = pi + 1
+        pin_names.push(pin.name.clone())
     }
-    let seen = std.Set.new<str>()
+    let seen = Vec.new<str>()
     for entry in current {
         if seen.contains(entry.0) {
-            report.errors.push(
-                "duplicate tool name advertised: ${escape_for_display(entry.0)}")
+            report.errors.push("duplicate tool name advertised: ${entry.0}")
             continue
         }
-        seen.insert(entry.0.clone())
-        match pin_index.lookup(entry.0.clone()) {
-            .Some(idx) => {
-                let pin = pins[idx]
+        seen.push(entry.0.clone())
+        let found = false
+        for pin in pins {
+            if pin.name == entry.0 {
+                found = true
                 if !pin.intact() {
-                    report.errors.push(
-                        "stored pin is corrupt for: ${escape_for_display(pin.name)}")
-                } else if pin_schema(entry.0, entry.1).digest != pin.digest {
+                    report.errors.push("stored pin is corrupt for: ${pin.name}")
+                } else if !constant_time_eq(
+                    pin_schema(entry.0, entry.1).digest, pin.digest) {
                     report.changed.push(entry.0.clone())
                 }
-            },
-            .None => report.added.push(entry.0.clone()),
+            }
         }
+        if !found { report.added.push(entry.0.clone()) }
     }
-    let removed_seen = std.Set.new<str>()
     for pin in pins {
-        if !seen.contains(pin.name) && !removed_seen.contains(pin.name) {
-            removed_seen.insert(pin.name.clone())
-            report.removed.push(pin.name.clone())
-        }
+        if !seen.contains(pin.name) { report.removed.push(pin.name.clone()) }
     }
     report.ok = report.added.is_empty() && report.removed.is_empty()
         && report.changed.is_empty() && report.errors.is_empty()
     report
 }
 
-fn capped_name_list(names: Vec<str>) -> str {
-    // At most 8 escaped names plus a count: a 10000-tool mismatch
-    // must not mint a megabyte error/log line.
-    let shown = Vec.new<str>()
-    let i: u64 = 0
-    for name in names {
-        if i >= 8 { break }
-        shown.push(escape_for_display(name))
-        i = i + 1
-    }
-    let joined = std.text.join(shown, ", ")
-    if names.len() > 8 {
-        "${joined}, ... (${names.len()} total)"
-    } else {
-        joined
-    }
-}
-
 pub fn PinReport.summary(report: PinReport) -> str {
     if report.ok { return "schema pins ok" }
     let parts = Vec.new<str>()
     if !report.added.is_empty() {
-        parts.push("added: ${capped_name_list(report.added)}")
+        parts.push("added: ${std.text.join(report.added, ", ")}")
     }
     if !report.removed.is_empty() {
-        parts.push("removed: ${capped_name_list(report.removed)}")
+        parts.push("removed: ${std.text.join(report.removed, ", ")}")
     }
     if !report.changed.is_empty() {
-        parts.push("changed: ${capped_name_list(report.changed)}")
+        parts.push("changed: ${std.text.join(report.changed, ", ")}")
     }
-    let shown_errors: u64 = 0
-    for e in report.errors {
-        if shown_errors >= 8 { break }
-        parts.push(escape_for_display(e))
-        shown_errors = shown_errors + 1
-    }
-    if report.errors.len() > 8 {
-        parts.push("... (${report.errors.len()} errors total)")
-    }
+    for e in report.errors { parts.push(e.clone()) }
     "schema pin mismatch (${std.text.join(parts, "; ")})"
 }

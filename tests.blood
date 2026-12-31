@@ -944,7 +944,9 @@ test "tool name spoofing pin mac and display escaping" {
         digest: sha256_hex("{\"type\":\"string\"}"),
         mac: pin.mac.clone(),
     }
-    assert forged.intact()
+    // Name-bound v2 digest: a legacy digest of the canonical text
+    // alone (or a renamed pin) no longer verifies unkeyed either.
+    assert !forged.intact()
     assert !forged.intact_with_key("trust-store-key")
     // HMAC known vector (RFC 4231 test case 1 style key/message).
     assert hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog")

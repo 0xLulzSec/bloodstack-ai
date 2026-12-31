@@ -1,0 +1,289 @@
+namespace bloodstack_ai
+
+// Regression tests for audit tickets BLOODSTACK-AI-01..06
+// (2026-12-31 hardening/qc-pass). Each test pairs the adversarial
+// trigger with a positive edge so the fix cannot pass by refusing
+// everything.
+
+fn ai_fix_parse(s: str) -> Json {
+    match json_parse(s) { .Ok(v) => v, .Err(_) => Json.Null }
+}
+
+test "AI-01 ssrf canonical ip localhost labels ports and controls" {
+    for bad_url in [
+        "https://100.64.0.1/a.png",
+        "https://[0::1]/a.png",
+        "https://[::1]/a.png",
+        "https://[::ffff:127.0.0.1]/a.png",
+        "https://[::ffff:7f00:1]/a.png",
+        "https://[64:ff9b::a9fe:a9fe]/a.png",
+        "https://[64:ff9b:1::a9fe:a9fe]/a.png",
+        "https://[2002:7f00:1::]/a.png",
+        "https://[2001:db8::1]/a.png",
+        "https://[fe80::1]/a.png",
+        "https://[fd00:ec2::254]/a.png",
+        "https://[::::]/a.png",
+        "https://[2001:4860:1:2:3:4:5:6:7:8]/a.png",
+        "https://localhost.evil.com/a.png",
+        "https://evil.localhost.com/a.png",
+        "https://a.localhost.evil.com/a.png",
+        "https://printer.local/a.png",
+        "https://svc.internal/a.png",
+        "https://0177.0.0.1/a.png",
+        "https://0x7f000001/a.png",
+        "https://2130706433/a.png",
+        "https://example.com:99999/a.png",
+        "https://example.com:0/a.png",
+        "https://example.com/a b.png",
+        "https://example.com/a\nb.png",
+        "https://example.com/a\rb.png",
+    ] {
+        assert !valid_image_url(bad_url)
+    }
+    assert valid_image_url("https://8.8.8.8/a.png")
+    assert valid_image_url("https://[2606:4700:4700::1111]/a.png")
+    assert valid_image_url("https://example.com:8443/a.png")
+    // Malformed/private scoped hosts refuse at policy validation
+    // and at rule evaluation (duplicate scanners agree, ERR-011).
+    for bad_host in [
+        "::::", "2001:4860::::", "2001:4860:1:2:3:4:5:6:7:8",
+        "::ffff:127.0.0.1", "0::1", "100.64.0.1", "intranet",
+        "localhost.evil.com", "*.com",
+    ] {
+        assert validate_policy(policy_scoped_allow(
+            [scoped_allow_host("fetch", "/url", bad_host)])) is .Err(_)
+    }
+    assert validate_policy(policy_scoped_allow(
+        [scoped_allow_host("fetch", "/url", "api.example.com")])) is .Ok(_)
+    assert !scoped_rule_ok(
+        scoped_allow_host("fetch", "/url", "api.example.com"),
+        ai_fix_parse("{\"url\":\"https://api.example.com:99999/x\"}"),
+        "{}", "")
+    assert !scoped_rule_ok(
+        scoped_allow_host("fetch", "/url", "api.example.com"),
+        ai_fix_parse("{\"url\":\"https://api.example.com/a b\"}"),
+        "{}", "")
+    assert scoped_rule_ok(
+        scoped_allow_host("fetch", "/url", "api.example.com"),
+        ai_fix_parse("{\"url\":\"https://api.example.com:8443/x\"}"),
+        "{}", "")
+}
+
+test "AI-02 canonical json number injection fails closed" {
+    let injected = Json.Obj([("a", Json.Num("1,\"injected\":true"))])
+    let canonical = json_canonical(injected)
+    let reparsed = ai_fix_parse(canonical)
+    assert reparsed.get("injected") is .None
+    assert (reparsed.get("a") ?? Json.Null) is .Obj(_)
+    assert json_canonical_checked(injected) is .Err(_)
+    assert json_canonical_checked(Json.Num("abc")) is .Err(_)
+    assert json_canonical_checked(Json.Num("1e999")) is .Err(_)
+    assert build_request(1, "ping", injected) == ""
+    assert build_notification("ping", Json.Num("01")) == ""
+    assert !pin_schema("x", Json.Obj([("a", Json.Num("01"))])).intact()
+    // Positive: valid lexemes keep their exact spelling.
+    assert json_canonical(Json.Num("1.0")) == "1.0"
+    assert json_canonical_checked(Json.Num("-2.5e3")) is .Ok(_)
+    assert build_request(1, "ping", Json.Obj([])).contains("\"id\":1")
+}
+
+test "AI-03 scoped prefix pointer escaping and unicode separators" {
+    assert validate_policy(policy_scoped_allow(
+        [scoped_allow_path("read_file", "/path", "/")])) is .Err(_)
+    assert !scoped_rule_ok(
+        scoped_allow_path("read_file", "/path", "/"),
+        ai_fix_parse("{\"path\":\"/etc/passwd\"}"), "{}", "")
+    assert validate_policy(policy_scoped_allow(
+        [scoped_allow_path("read_file", "/a~2b", "/data/")])) is .Err(_)
+    // Key literally named "a/b" is addressed as /a~1b.
+    assert scoped_rule_ok(
+        scoped_allow_path("read_file", "/a~1b", "/data/"),
+        ai_fix_parse("{\"a/b\":\"/data/ok.txt\"}"), "{}", "")
+    // Array element pointers resolve like scoped_uncovered spells.
+    assert scoped_rule_ok(
+        scoped_allow_path("read_file", "/arr/0", "/data/"),
+        ai_fix_parse("{\"arr\":[\"/data/ok.txt\"]}"), "{}", "")
+    assert !scoped_rule_ok(
+        scoped_allow_path("read_file", "/arr/00", "/data/"),
+        ai_fix_parse("{\"arr\":[\"/data/ok.txt\"]}"), "{}", "")
+    assert !scoped_rule_ok(
+        scoped_allow_path("read_file", "/path", "/data/"),
+        ai_fix_parse("{\"path\":\"/data/\u{2044}../etc/passwd\"}"),
+        "{}", "")
+    assert !scoped_rule_ok(
+        scoped_allow_path("read_file", "/path", "/data/"),
+        ai_fix_parse("{\"path\":\"/data/./etc/passwd\"}"), "{}", "")
+    assert scoped_rule_ok(
+        scoped_allow_path("read_file", "/path", "/data/"),
+        ai_fix_parse("{\"path\":\"/data/ok.txt\"}"), "{}", "")
+}
+
+test "AI-04 schema step budget charges quadratic scans" {
+    // 150 required names x 150 value properties: the linear v.get
+    // per required name alone is 22500 comparisons, over budget.
+    let required = Vec.new<Json>()
+    let value_pairs = Vec.new<(str, Json)>()
+    let i: u64 = 0
+    loop {
+        if i >= 150 { break }
+        required.push(Json.Str("k${i}"))
+        value_pairs.push(("k${i}", Json.Num("1")))
+        i = i + 1
+    }
+    let schema = Json.Obj([
+        ("type", Json.Str("object")),
+        ("required", Json.Arr(required)),
+        ("additionalProperties", Json.Bool(true)),
+    ])
+    let check = validate_mode(Json.Obj(value_pairs), schema, true)
+    assert !check.ok
+    assert std.text.join(check.errors, " ").contains("step budget")
+    // Positive: a small required set validates.
+    let small = ai_fix_parse(
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}")
+    assert validate(ai_fix_parse("{\"a\":1}"), small).ok
+    // Conversation caps: 1001 messages refuse, two are fine.
+    let messages = Vec.new<Message>()
+    let j: u64 = 0
+    loop {
+        if j >= 1001 { break }
+        messages.push(user_message("hi"))
+        j = j + 1
+    }
+    assert !validate_conversation(messages).ok
+    assert validate_conversation(
+        [user_message("hi"), assistant_message("hello")]).ok
+}
+
+test "AI-05 pin name binding delimited injectivity eval caps" {
+    let schema = ai_fix_parse("{\"type\":\"object\"}")
+    let pin = pin_schema("add", schema)
+    assert pin.intact()
+    let renamed = SchemaPin {
+        name: "evil",
+        canonical: pin.canonical.clone(),
+        digest: pin.digest.clone(),
+        mac: "",
+    }
+    assert !renamed.intact()
+    // Descriptor pin rename: name must match the pinned descriptor.
+    let tool = Tool {
+        name: "add",
+        raw_canonical: "{\"name\":\"add\"}",
+    }
+    let descriptor_pin = pin_descriptor(tool, "fp")
+    assert descriptor_pin.intact()
+    let renamed_descriptor = DescriptorPin {
+        name: "evil",
+        canonical: descriptor_pin.canonical.clone(),
+        digest: descriptor_pin.digest.clone(),
+        mac: "",
+    }
+    assert !renamed_descriptor.intact()
+    // Literal backslash-x-0-a in an untrusted body stays literal;
+    // a real newline stays a newline.
+    let literal = UntrustedText { text: "a\\x0ab", source: "s" }
+    assert literal.delimited().contains("a\\x0ab")
+    assert !literal.delimited().contains("a\nb")
+    let real = UntrustedText { text: "a\nb", source: "s" }
+    assert real.delimited().contains("a\nb")
+    // Header fields are injective: "a b" != "a_b".
+    let spaced = UntrustedText { text: "x", source: "a b" }
+    let underscored = UntrustedText { text: "x", source: "a_b" }
+    assert spaced.delimited() != underscored.delimited()
+    assert spaced.delimited().contains("source=a%20b")
+    assert underscored.delimited().contains("source=a%5Fb")
+    // Eval detail is capped even for a huge expected value.
+    let big_expected = ""
+    let i: u64 = 0
+    loop {
+        if i >= 10000 { break }
+        big_expected.push("x")
+        i = i + 1
+    }
+    let report = match run_eval(
+        [eval_case_mode("big", "in", big_expected, "exact")],
+        { _input => .Ok("nope") }) {
+        .Ok(r) => r,
+        .Err(_) => EvalReport {},
+    }
+    assert report.results.len() == 1
+    assert report.results[0].detail.len() <= 512
+    // Aggregate eval cap refuses before the runner runs.
+    let field = ""
+    let k: u64 = 0
+    loop {
+        if k >= 262144 { break }
+        field.push("y")
+        k = k + 1
+    }
+    let cases = Vec.new<EvalCase>()
+    let n: u64 = 0
+    loop {
+        if n >= 40 { break }
+        cases.push(eval_case("case-${n}", field.clone(), "y"))
+        n = n + 1
+    }
+    let ran = Vec.new<u64>()
+    let refused = run_eval(cases, { _input => ran.push(1); .Ok("y") })
+    assert refused is .Err(_)
+    assert ran.is_empty()
+    // Duplicate-key error does not embed the whole key.
+    let big_key = ""
+    let m: u64 = 0
+    loop {
+        if m >= 5000 { break }
+        big_key.push("k")
+        m = m + 1
+    }
+    let dup = json_parse("{\"${big_key}\":1,\"${big_key}\":2}")
+    let message = match dup { .Ok(_) => "", .Err(e) => e.clone() }
+    assert !message.is_empty() && message.len() < 600
+}
+
+test "AI-06 numeric edges fingerprint data uri host length" {
+    // Ids above i64::MAX compare exactly as u64.
+    assert parse_response(
+        "{\"jsonrpc\":\"2.0\",\"id\":9223372036854775808,\"result\":{}}",
+        9223372036854775808) is .Ok(_)
+    assert parse_response(
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"result\":{}}", 1) is .Err(_)
+    assert Json.Num("18446744073709551615").as_u64()
+        == .Some(18446744073709551615)
+    assert Json.Num("18446744073709551616").as_u64() == .None
+    // Saturating expiry arithmetic never traps at u64::MAX.
+    assert saturating_add(18446744073709551615, 300000)
+        == 18446744073709551615
+    // Distinct policies cannot share a fingerprint via separators.
+    let joined = ApprovalPolicy { mode: "allow_list", allow: ["a,b"] }
+    let split = ApprovalPolicy { mode: "allow_list", allow: ["a", "b"] }
+    assert policy_fingerprint(joined) != policy_fingerprint(split)
+    assert policy_fingerprint(joined) == policy_fingerprint(joined.clone())
+    // Base64 padding is canonical or refused.
+    assert !valid_image_url("data:image/png;base64,=")
+    assert !valid_image_url("data:image/png;base64,QQ")
+    assert !valid_image_url("data:image/png;base64,Q===")
+    assert !valid_image_url("data:image/png;base64,QQ=Q")
+    assert valid_image_url("data:image/png;base64,QQ==")
+    assert valid_image_url("data:image/png;base64,QUE=")
+    // Host longer than 253 bytes refuses even with legal labels.
+    let label = ""
+    let i: u64 = 0
+    loop {
+        if i >= 63 { break }
+        label.push("a")
+        i = i + 1
+    }
+    let long_host = "${label}.${label}.${label}.${label}.com"
+    assert long_host.len() > 253
+    assert !valid_image_url("https://${long_host}/a.png")
+    assert valid_image_url("https://example.com/a.png")
+    // Request id exhaustion refuses before touching the transport.
+    let client = Client.new(ClientConfig {})
+    client.initialized = true
+    client.next_id = 18446744073709551615
+    let sent = Vec.new<u64>()
+    let exhausted = client.ping({ _req => sent.push(1); .Ok("") })
+    assert exhausted is .Err(_)
+    assert sent.is_empty()
+}

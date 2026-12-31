@@ -131,6 +131,41 @@ pub fn Json.as_i64(v: Json) -> Option<i64> {
     }
 }
 
+// Exact unsigned value, or .None when invalid/non-finite/fractional/
+// outside u64. JSON-RPC ids are u64 here: routing them through i64
+// broke every id above i64::MAX (BLOODSTACK-AI-06).
+pub fn Json.as_u64(v: Json) -> Option<u64> {
+    match v {
+        .Num(raw) => {
+            if !json_number_is_finite(v) { return .None }
+            let parts = decimal_parts(raw)
+            if parts.1 == "0" { return .Some(0) }
+            if parts.0 == "-" || parts.2 < 0 { return .None }
+            if parts.1.len().to_i64() + parts.2 > 20 { return .None }
+            let limit: u64 = 18446744073709551615
+            let magnitude: u64 = 0
+            let i: u64 = 0
+            loop {
+                if i >= parts.1.len() { break }
+                let digit = (parts.1.byte(i) - 48).to_u64()
+                if magnitude > (limit - digit) / 10 { return .None }
+                magnitude = magnitude * 10 + digit
+                i = i + 1
+            }
+            let zeros = parts.2.to_u64()
+            let z: u64 = 0
+            loop {
+                if z >= zeros { break }
+                if magnitude > limit / 10 { return .None }
+                magnitude = magnitude * 10
+                z = z + 1
+            }
+            .Some(magnitude)
+        },
+        _ => .None,
+    }
+}
+
 pub fn Json.len(v: Json) -> u64 {
     match v {
         .Arr(items) => items.len(),
@@ -422,6 +457,15 @@ fn display_forbidden(cp: u64) -> bool {
 }
 
 pub fn escape_for_display(s: str) -> str {
+    escape_for_display_mode(s, false)
+}
+
+// keep_newline_tab preserves real LF/TAB for untrusted-body display.
+// This is a direct mode, never a post-replace of the escaped text:
+// replacing the two-character sequence backslash-x-0-a afterwards
+// would reinterpret a literal in the body as a newline and forge
+// line structure inside the delimited block (BLOODSTACK-AI-05).
+fn escape_for_display_mode(s: str, keep_newline_tab: bool) -> str {
     let buf = std.bytes.Bytes.new()
     let hex = "0123456789abcdef"
     let i: u64 = 0
@@ -446,7 +490,9 @@ pub fn escape_for_display(s: str) -> str {
             cp = ((b & 31).to_u64() << 6) + (s.byte(i + 1) & 63).to_u64()
             width = 2
         }
-        if display_forbidden(cp) {
+        if keep_newline_tab && (cp == 10 || cp == 9) {
+            buf.push_byte(b)
+        } else if display_forbidden(cp) {
             if cp < 256 {
                 buf.push_str("\\x")
                 buf.push_byte(hex.byte((cp >> 4) % 16))
@@ -478,7 +524,42 @@ pub fn escape_for_display(s: str) -> str {
         }
         i = i + width
     }
-    buf.to_str() ?? ""
+    // Bytes are copied/escaped from a valid str, so decode cannot
+    // fail; the Err arm is explicit fail-closed, never a silent
+    // empty-string bypass in a security surface (ERR-003).
+    match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => "\\x3f",
+    }
+}
+
+// Length-capped display text: error/audit/detail surfaces must not
+// embed an unbounded key, value, or canonical document (AI-05).
+// Truncation lands on a char boundary, never a raw byte slice.
+fn capped_display_text(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let marker = "...[truncated]"
+    if max_bytes <= marker.len() { return marker.clone() }
+    let keep = max_bytes - marker.len()
+    "${text[0..std.text.floor_char_boundary(text, keep)].clone()}${marker}"
+}
+
+fn capped_escape(text: str, max_bytes: u64) -> str {
+    capped_display_text(escape_for_display(text), max_bytes)
+}
+
+// Constant-time equality for digests/MACs: length is not secret,
+// content comparison never short-circuits (BLOODSTACK-AI-05).
+fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        diff = diff | (a.byte(i) ^ b.byte(i)).to_u64()
+        i = i + 1
+    }
+    diff == 0
 }
 
 // Text that came from a tool/server/import: data, never instructions.
@@ -511,20 +592,26 @@ fn delimited_field(text: str) -> str {
     // every "<"/">" (not just "<<<"/">>>") also stops a field ending
     // in ">" from re-forming an extra ">>>" against the header's own
     // closing marker ("c>" + ">>>" = ">>>>", two overlapping hits).
-    // "%" is encoded first so the encoding stays injective.
+    // "%" is encoded first so the encoding stays injective; space,
+    // underscore, backslash, and "=" are encoded too, so "a b" and
+    // "a_b" (and an escaped control vs its literal spelling) can
+    // never collide in the header (BLOODSTACK-AI-05).
     escape_for_display(text)
         .replace("%", "%25")
+        .replace("\\", "%5C")
         .replace("<", "%3C")
         .replace(">", "%3E")
-        .replace(" ", "_")
+        .replace("_", "%5F")
+        .replace(" ", "%20")
+        .replace("=", "%3D")
 }
 
 fn escape_untrusted_body(text: str) -> str {
-    // Like escape_for_display but keeps \n and \t readable: ESC,
+    // Like escape_for_display but keeps real LF/TAB readable: ESC,
     // bidi and other format controls must not reach a terminal,
-    // log, or model context invisibly inside the delimiters.
-    let escaped = escape_for_display(text)
-    escaped.replace("\\x0a", "\n").replace("\\x09", "\t")
+    // log, or model context invisibly inside the delimiters. A
+    // literal backslash-x-0-a in the body stays literal text.
+    escape_for_display_mode(text, true)
 }
 
 pub fn UntrustedText.delimited(u: UntrustedText) -> str {
@@ -538,7 +625,10 @@ fn push_json_string(out: str, s: str) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_str(out)
     push_json_string_bytes(mut buf, s)
-    buf.to_str() ?? out.clone()
+    match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => out.clone(),
+    }
 }
 
 // Append the quoted form to a byte buffer. Canonical encoding uses
@@ -599,7 +689,22 @@ pub fn json_canonical(v: Json) -> str {
             .Node(node) => match node {
                 .Null => out.push_str("null"),
                 .Bool(b) => out.push_str(if b { "true" } else { "false" }),
-                .Num(raw) => out.push_str(raw),
+                .Num(raw) => {
+                    if valid_number_lexeme(raw) {
+                        out.push_str(raw)
+                    } else {
+                        // Constructed Json.Num is public and may carry
+                        // an untrusted lexeme: emitting it verbatim was
+                        // wire-format injection (Num("1,\"x\":true")).
+                        // Neutralize to a sentinel object carrying the
+                        // raw text as a quoted string; security
+                        // consumers use json_canonical_checked and
+                        // refuse outright (BLOODSTACK-AI-02).
+                        out.push_str("{\"$$bloodstack_invalid_number\":")
+                        push_json_string_bytes(mut out, raw)
+                        out.push_str("}")
+                    }
+                },
                 .Str(s) => push_json_string_bytes(mut out, s),
                 .Arr(items) => {
                     out.push_str("[")
@@ -640,7 +745,76 @@ pub fn json_canonical(v: Json) -> str {
             },
         }
     }
-    out.to_str() ?? ""
+    match try out.to_str() {
+        .Ok(v) => v,
+        // Unreachable for valid str inputs; empty canonical text
+        // never reparses and never pins intact (fail closed).
+        .Err(_) => "",
+    }
+}
+
+// True when any constructed number is lexeme-invalid or non-finite.
+// Iterative: deep constructed values must not overflow the stack.
+pub fn json_has_invalid_number(v: Json) -> bool {
+    let stack = Vec.new<Json>()
+    stack.push(v.clone())
+    loop {
+        let node = match stack.try_pop() {
+            .Some(n) => n,
+            .None => break,
+        }
+        match node {
+            .Num(raw) => {
+                if !json_number_is_finite(Json.Num(raw.clone())) {
+                    return true
+                }
+            },
+            .Arr(items) => {
+                for item in move items { stack.push(item) }
+            },
+            .Obj(pairs) => {
+                for pair in move pairs { stack.push(pair.1) }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+// Canonical form for security consumers (wire building, pinning,
+// digests): refuses invalid/non-finite constructed numbers instead
+// of neutralizing them (BLOODSTACK-AI-02).
+pub fn json_canonical_checked(v: Json) -> Result<str, str> {
+    if json_has_invalid_number(v) {
+        return .Err("json contains an invalid or non-finite number")
+    }
+    .Ok(json_canonical(v))
+}
+
+// Node count, stopping as soon as it exceeds `cap` (returns cap+1):
+// allocation/CPU guard for constructed values (BLOODSTACK-AI-04).
+fn json_node_count_capped(v: Json, cap: u64) -> u64 {
+    let count: u64 = 0
+    let stack = Vec.new<Json>()
+    stack.push(v.clone())
+    loop {
+        let node = match stack.try_pop() {
+            .Some(n) => n,
+            .None => break,
+        }
+        count = count + 1
+        if count > cap { return count }
+        match node {
+            .Arr(items) => {
+                for item in move items { stack.push(item) }
+            },
+            .Obj(pairs) => {
+                for pair in move pairs { stack.push(pair.1) }
+            },
+            _ => {},
+        }
+    }
+    count
 }
 
 // ---------- strict parsing ----------
@@ -846,7 +1020,7 @@ fn Parser.value(mut p: Parser, depth: u64) -> Result<Json, str> {
                 .Err(m) => return .Err(m),
             }
             if seen_keys.contains(key) {
-                return .Err("duplicate object key: ${escape_for_display(key)}")
+                return .Err("duplicate object key: ${capped_escape(key, 128)}")
             }
             seen_keys.insert(key.clone())
             p.skip_ws()
@@ -969,7 +1143,11 @@ pub fn sha256_hex(text: str) -> str {
         buf.push_byte(hex.byte((b & 15).to_u64()))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    match try buf.to_str() {
+        .Ok(v) => v,
+        // Hex output is ASCII; empty digest never verifies.
+        .Err(_) => "",
+    }
 }
 
 // HMAC-SHA256 (RFC 2104) lowercase hex, for keyed pin MACs. A pin
@@ -1026,5 +1204,9 @@ pub fn hmac_sha256_hex(key: str, text: str) -> str {
         buf.push_byte(hex.byte((b & 15).to_u64()))
         k = k + 1
     }
-    buf.to_str() ?? ""
+    match try buf.to_str() {
+        .Ok(v) => v,
+        // Hex output is ASCII; empty digest never verifies.
+        .Err(_) => "",
+    }
 }
