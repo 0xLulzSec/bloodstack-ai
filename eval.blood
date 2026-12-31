@@ -20,6 +20,11 @@ pub const MAX_EVAL_CASES: u64 = 1000
 pub const MAX_EVAL_NAME_BYTES: u64 = 256
 pub const MAX_EVAL_FIELD_BYTES: u64 = 262144
 pub const MAX_EVAL_ACTUAL_BYTES: u64 = 262144
+// Aggregate retained bytes across the whole suite/report: per-field
+// caps alone allowed 1000 cases x 256 KiB fields retained, with
+// expected/actual embedded uncapped in failure detail (AI-05).
+pub const MAX_EVAL_TOTAL_BYTES: u64 = 8388608
+pub const MAX_EVAL_DETAIL_BYTES: u64 = 512
 
 pub struct EvalCase {
     name: str = "",
@@ -103,6 +108,14 @@ fn validate_eval_cases(cases: Vec<EvalCase>) -> Result<(), str> {
     if cases.len() > MAX_EVAL_CASES {
         return .Err("eval suite exceeds ${MAX_EVAL_CASES} cases")
     }
+    let total_bytes: u64 = 0
+    for c in cases {
+        total_bytes = total_bytes + c.name.len() + c.input.len()
+            + c.expected.len() + c.mode.len()
+        if total_bytes > MAX_EVAL_TOTAL_BYTES {
+            return .Err("eval suite exceeds ${MAX_EVAL_TOTAL_BYTES} aggregate bytes")
+        }
+    }
     let names = Vec.new<str>()
     for c in cases {
         if c.name.is_empty() { return .Err("eval case has an empty name") }
@@ -142,15 +155,18 @@ pub fn run_eval(
         .Err(m) => return .Err(m),
     }
     let results = Vec.new<EvalResult>()
+    let retained_actual: u64 = 0
     for c in cases {
         match runner(c.input) {
             .Ok(actual) => {
-                if actual.len() > MAX_EVAL_ACTUAL_BYTES {
+                retained_actual = retained_actual + actual.len()
+                if actual.len() > MAX_EVAL_ACTUAL_BYTES
+                    || retained_actual > MAX_EVAL_TOTAL_BYTES {
                     results.push(EvalResult {
                         name: c.name.clone(),
                         passed: false,
                         actual: "",
-                        detail: "runner output exceeds ${MAX_EVAL_ACTUAL_BYTES} bytes",
+                        detail: "runner output exceeds per-case or aggregate byte cap",
                     })
                 } else {
                     let verdict = check_case(c, actual)
@@ -158,7 +174,7 @@ pub fn run_eval(
                         name: c.name.clone(),
                         passed: verdict.0,
                         actual: actual.clone(),
-                        detail: verdict.1,
+                        detail: capped_display_text(escape_for_display(verdict.1), MAX_EVAL_DETAIL_BYTES),
                     })
                 }
             },
@@ -187,15 +203,18 @@ pub fn run_eval_scored(
         .Err(m) => return .Err(m),
     }
     let results = Vec.new<EvalResult>()
+    let retained_actual: u64 = 0
     for c in cases {
         match runner(c.input) {
             .Ok(actual) => {
-                if actual.len() > MAX_EVAL_ACTUAL_BYTES {
+                retained_actual = retained_actual + actual.len()
+                if actual.len() > MAX_EVAL_ACTUAL_BYTES
+                    || retained_actual > MAX_EVAL_TOTAL_BYTES {
                     results.push(EvalResult {
                         name: c.name.clone(),
                         passed: false,
                         actual: "",
-                        detail: "runner output exceeds ${MAX_EVAL_ACTUAL_BYTES} bytes",
+                        detail: "runner output exceeds per-case or aggregate byte cap",
                     })
                 } else {
                     let passed = scorer(c, actual)
