@@ -53,9 +53,22 @@ struct ValidateState {
     exceeded: bool = false,
 }
 
+// One validation error is a log/approval surface: property names
+// and const/enum canonicals inside it are server/model supplied,
+// so cap each message (escaped at construction) instead of
+// returning a multi-KiB forged line. 32 errors x 1024 bounds the
+// whole list too.
+pub const MAX_VALIDATION_ERROR_BYTES: u64 = 1024
+
 fn ValidateState.push_err(mut st: ValidateState, message: str) {
     if st.errors.len() < MAX_VALIDATION_ERRORS {
-        st.errors.push(message.clone())
+        let safe = escape_for_display(message)
+        if safe.len() > MAX_VALIDATION_ERROR_BYTES {
+            let marker = "...[truncated]"
+            let keep = MAX_VALIDATION_ERROR_BYTES - marker.len()
+            safe = "${safe[0..std.text.floor_char_boundary(safe, keep)].clone()}${marker}"
+        }
+        st.errors.push(safe)
     } else if st.errors.len() == MAX_VALIDATION_ERRORS {
         st.errors.push("too many validation errors (capped)")
     }
@@ -650,53 +663,92 @@ pub struct PinReport {
 // use the tools until a human reviews and re-pins.
 pub fn verify_pins(pins: Vec<SchemaPin>, current: Vec<(str, Json)>) -> PinReport {
     let report = PinReport {}
-    let pin_names = Vec.new<str>()
+    // Map/Set lookups, not nested scans: pins and advertised tools
+    // are both caller/server sized (max_tools defaults to 10000),
+    // so pin x tool matching must not be quadratic. Names in
+    // errors are escaped: a stored pin name is untrusted text.
+    let pin_index = std.Map.new<str, u64>()
+    let pi: u64 = 0
     for pin in pins {
-        if pin_names.contains(pin.name) {
-            report.errors.push("duplicate stored pin for: ${pin.name}")
+        if pin_index.lookup(pin.name.clone()) is .Some(_) {
+            report.errors.push(
+                "duplicate stored pin for: ${escape_for_display(pin.name)}")
+        } else {
+            pin_index.insert(pin.name.clone(), pi)
         }
-        pin_names.push(pin.name.clone())
+        pi = pi + 1
     }
-    let seen = Vec.new<str>()
+    let seen = std.Set.new<str>()
     for entry in current {
         if seen.contains(entry.0) {
-            report.errors.push("duplicate tool name advertised: ${entry.0}")
+            report.errors.push(
+                "duplicate tool name advertised: ${escape_for_display(entry.0)}")
             continue
         }
-        seen.push(entry.0.clone())
-        let found = false
-        for pin in pins {
-            if pin.name == entry.0 {
-                found = true
+        seen.insert(entry.0.clone())
+        match pin_index.lookup(entry.0.clone()) {
+            .Some(idx) => {
+                let pin = pins[idx]
                 if !pin.intact() {
-                    report.errors.push("stored pin is corrupt for: ${pin.name}")
+                    report.errors.push(
+                        "stored pin is corrupt for: ${escape_for_display(pin.name)}")
                 } else if pin_schema(entry.0, entry.1).digest != pin.digest {
                     report.changed.push(entry.0.clone())
                 }
-            }
+            },
+            .None => report.added.push(entry.0.clone()),
         }
-        if !found { report.added.push(entry.0.clone()) }
     }
+    let removed_seen = std.Set.new<str>()
     for pin in pins {
-        if !seen.contains(pin.name) { report.removed.push(pin.name.clone()) }
+        if !seen.contains(pin.name) && !removed_seen.contains(pin.name) {
+            removed_seen.insert(pin.name.clone())
+            report.removed.push(pin.name.clone())
+        }
     }
     report.ok = report.added.is_empty() && report.removed.is_empty()
         && report.changed.is_empty() && report.errors.is_empty()
     report
 }
 
+fn capped_name_list(names: Vec<str>) -> str {
+    // At most 8 escaped names plus a count: a 10000-tool mismatch
+    // must not mint a megabyte error/log line.
+    let shown = Vec.new<str>()
+    let i: u64 = 0
+    for name in names {
+        if i >= 8 { break }
+        shown.push(escape_for_display(name))
+        i = i + 1
+    }
+    let joined = std.text.join(shown, ", ")
+    if names.len() > 8 {
+        "${joined}, ... (${names.len()} total)"
+    } else {
+        joined
+    }
+}
+
 pub fn PinReport.summary(report: PinReport) -> str {
     if report.ok { return "schema pins ok" }
     let parts = Vec.new<str>()
     if !report.added.is_empty() {
-        parts.push("added: ${std.text.join(report.added, ", ")}")
+        parts.push("added: ${capped_name_list(report.added)}")
     }
     if !report.removed.is_empty() {
-        parts.push("removed: ${std.text.join(report.removed, ", ")}")
+        parts.push("removed: ${capped_name_list(report.removed)}")
     }
     if !report.changed.is_empty() {
-        parts.push("changed: ${std.text.join(report.changed, ", ")}")
+        parts.push("changed: ${capped_name_list(report.changed)}")
     }
-    for e in report.errors { parts.push(e.clone()) }
+    let shown_errors: u64 = 0
+    for e in report.errors {
+        if shown_errors >= 8 { break }
+        parts.push(escape_for_display(e))
+        shown_errors = shown_errors + 1
+    }
+    if report.errors.len() > 8 {
+        parts.push("... (${report.errors.len()} errors total)")
+    }
     "schema pin mismatch (${std.text.join(parts, "; ")})"
 }

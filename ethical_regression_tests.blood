@@ -434,3 +434,114 @@ test "ethical regression audit caps cursor and unaudited ack refused" {
     let listed_err = match listed { .Ok(_) => "", .Err(m) => m.clone() }
     assert listed_err.contains("nextCursor exceeds 8192")
 }
+
+test "ethical regression chat caps refuse quadratic conversation" {
+    // Message count cap refuses before the id scan.
+    let msgs = Vec.new<Message>()
+    let i: u64 = 0
+    loop {
+        if i > MAX_CHAT_MESSAGES { break }
+        msgs.push(Message { role: .Assistant, parts: [.ToolCall { id: "c${i}", name: "add", arguments_json: "{}" }] })
+        i = i + 1
+    }
+    assert !validate_conversation(msgs).ok
+    assert messages_to_json(msgs) is .Err(_)
+    // Parts cap and per-field caps fail validation closed.
+    let parts = Vec.new<ContentPart>()
+    let j: u64 = 0
+    loop {
+        if j > MAX_MESSAGE_PARTS { break }
+        parts.push(.Text("x"))
+        j = j + 1
+    }
+    assert !Message { role: .User, parts }.validate().ok
+    let big_text = ""
+    let k: u64 = 0
+    loop {
+        if k > MAX_CHAT_TEXT_BYTES { break }
+        big_text.push("A")
+        k = k + 1
+    }
+    assert !user_message(big_text).validate().ok
+    assert assistant_tool_call(big_text, "add", "{}") is .Err(_)
+    assert tool_result_message(big_text, "x", false) is .Err(_)
+    assert !valid_image_url("https://example.com/${big_text}")
+    // Import count cap refuses before per-message work.
+    let text = "["
+    let n: u64 = 0
+    loop {
+        if n > MAX_CHAT_MESSAGES { break }
+        if n > 0 { text.push(",") }
+        text.push("{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"x\"}]}")
+        n = n + 1
+    }
+    text.push("]")
+    assert messages_from_json(text) is .Err(_)
+    assert messages_from_json_trusted(text) is .Err(_)
+}
+
+test "ethical regression policy caps refuse quadratic policy" {
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i > MAX_POLICY_NAMES { break }
+        names.push("t${i}")
+        i = i + 1
+    }
+    let big = ApprovalPolicy { mode: "allow_all", allow: names.clone() }
+    assert validate_policy(big) is .Err(_)
+    assert big.decide("t0") is .Deny(_)
+    // Invalid/oversized names and scoped fields refuse too.
+    assert validate_policy(policy_allow_list(["bad name"])) is .Err(_)
+    let rules = Vec.new<ScopedAllow>()
+    let j: u64 = 0
+    loop {
+        if j > MAX_POLICY_SCOPED_RULES { break }
+        rules.push(scoped_allow_path("read_file", "/p${j}", "/data/"))
+        j = j + 1
+    }
+    assert validate_policy(policy_scoped_allow(rules)) is .Err(_)
+    let long_prefix = "/"
+    let k: u64 = 0
+    loop {
+        if k > MAX_POLICY_PREFIX_BYTES { break }
+        long_prefix.push("a")
+        k = k + 1
+    }
+    long_prefix.push("/")
+    assert validate_policy(policy_scoped_allow(
+        [scoped_allow_path("read_file", "/path", long_prefix)])) is .Err(_)
+    // At-cap policy still validates and decides.
+    assert validate_policy(policy_allow_list(["add"])) is .Ok(_)
+    assert policy_allow_list(["add"]).decide("add") is .Allow
+}
+
+test "ethical regression mock caps refuse quadratic routes" {
+    let routes = Vec.new<(str, str)>()
+    let i: u64 = 0
+    loop {
+        if i > MAX_MOCK_ROUTES { break }
+        routes.push(("needle-${i}", "{}"))
+        i = i + 1
+    }
+    let mock = MockServer.new(routes)
+    assert mock.handle("needle-0") is .Err(_)
+    assert mock.requests.is_empty()
+    // Empty needle (matches everything) and oversized request refuse.
+    let empty_needle = MockServer.new([("", "ok")])
+    assert empty_needle.handle("anything") is .Err(_)
+    assert empty_needle.requests.is_empty()
+    let ok_mock = MockServer.new([("hit", "ok")])
+    assert ok_mock.handle("hit") is .Ok(_)
+    assert ok_mock.requests.len() == 1
+    // Recorded-request log is bounded, not ever-growing.
+    let full = MockServer.new([("hit", "ok")])
+    let j: u64 = 0
+    loop {
+        if j >= MAX_MOCK_REQUESTS { break }
+        full.requests.push("hit")
+        j = j + 1
+    }
+    assert full.handle("hit") is .Err(_)
+    assert full.requests.len() == MAX_MOCK_REQUESTS
+}

@@ -1,0 +1,365 @@
+namespace bloodstack_ai
+
+// Merge2 lane helpers, reconstructed after the original patch was
+// lost in a restart (main suite was 94/94 without them). Defensive
+// only, per ethical-hacking.md: SSRF variant resistance for
+// server-supplied resource URIs (OWASP API7), and untrusted error
+// text that cannot inject terminal/log lines or grow unbounded
+// (API8 verbose errors, log injection). No new I/O, no fetching:
+// these only judge strings a server already handed us.
+
+pub const MAX_RESOURCE_URI_BYTES: u64 = 8192
+pub const MAX_SAFE_ERROR_BYTES: u64 = 512
+pub const MAX_FETCH_REDIRECT_HOPS: u64 = 5
+pub const MAX_RESOLVED_ADDRESSES: u64 = 64
+
+// Short lane-local name for the display escaper: controls, ESC,
+// bidi/zero-width format characters become visible \xNN / \u{...}
+// text, and the output is a fixed point under re-escaping.
+fn escape(s: str) -> str {
+    escape_for_display(s)
+}
+
+// Server/transport error text made safe to surface or log: escaped
+// (no raw control, ESC, CR/LF, or bidi spoofing) and capped at
+// MAX_SAFE_ERROR_BYTES including an explicit truncation marker, so
+// a hostile or broken peer cannot flood logs or an approval prompt
+// with an unbounded "error". Short text passes through escaped but
+// otherwise unchanged.
+pub fn safe_error_text(text: str) -> str {
+    let safe = escape(text)
+    if safe.len() <= MAX_SAFE_ERROR_BYTES { return safe }
+    let marker = "...[truncated]"
+    let keep = MAX_SAFE_ERROR_BYTES - marker.len()
+    "${safe[0..std.text.floor_char_boundary(safe, keep)].clone()}${marker}"
+}
+
+// One host label a resolver might read as an IPv4 part: non-empty
+// decimal digits, or 0x-prefixed hex digits (input pre-lowercased).
+fn label_is_ipv4_part(label: str) -> bool {
+    let digits = if label.starts_with("0x") {
+        label[2..label.len()].clone()
+    } else {
+        label.clone()
+    }
+    if digits.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= digits.len() { break }
+        let b = digits.byte(i)
+        let ok = if label.starts_with("0x") {
+            (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        } else {
+            b >= 48 && b <= 57
+        }
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// True when a host is shaped like an IPv4 address attempt, in any
+// spelling some resolver might accept: canonical dotted quad
+// (8.8.8.8), short form (127.1), single integer (2130706433),
+// octal-looking leading zeros (0177.0.0.1), hex parts
+// (0x7f.0.0.1), or a DNS-looking name whose final label is numeric
+// (example.123 -- a numeric TLD makes it an IP form, not a name).
+// IPv6 literals (containing ':') are not IPv4 attempts; they are
+// judged by host_is_private. A trailing dot is the same host.
+fn host_is_ipv4_attempt(host: str) -> bool {
+    let lowered = lower_ascii(host)
+    let h = if lowered.ends_with(".") && lowered.len() > 1 {
+        lowered[0..lowered.len() - 1].clone()
+    } else {
+        lowered
+    }
+    if h.is_empty() || h.contains(":") { return false }
+    let labels = h.split(".")
+    let all_parts = for label in labels {
+        if !label_is_ipv4_part(label) { break false }
+    } else { true }
+    if all_parts { return true }
+    label_is_ipv4_part(labels[labels.len() - 1].clone())
+}
+
+// True for a DNS name that names an internal/reserved namespace
+// or embeds a private IPv4 address a wildcard-DNS service will
+// happily resolve for anyone (127.0.0.1.nip.io, 127-0-0-1.sslip.io,
+// 10.0.0.5.example.com): string judgement alone must refuse these,
+// because the name itself encodes the private destination --
+// waiting for the fetcher's resolver check is too late for a URI
+// already handed out as "public". Reserved/internal TLDs (.local
+// mDNS, .internal, .home.arpa/.arpa infrastructure, .onion,
+// .invalid/.test/.example, and the never-delegated .home/.corp/
+// .lan/.intranet search domains) are never public resources.
+fn host_is_internal_name(host: str) -> bool {
+    if host.contains(":") { return false }
+    let labels = lower_ascii(host).split(".")
+    if labels.is_empty() { return true }
+    let tld = labels[labels.len() - 1].clone()
+    let reserved: Vec<str> = [
+        "local", "internal", "intranet", "home", "corp", "lan",
+        "arpa", "onion", "invalid", "test", "example",
+    ]
+    for suffix in reserved {
+        if tld == suffix { return true }
+    }
+    // Four consecutive numeric labels are an embedded dotted
+    // quad; judge it by range (host_is_private also refuses
+    // leading-zero/out-of-range spellings, fail closed).
+    let i: u64 = 0
+    loop {
+        if i + 3 >= labels.len() { break }
+        let quad = "${labels[i]}.${labels[i + 1]}.${labels[i + 2]}.${labels[i + 3]}"
+        if label_is_ipv4_part(labels[i].clone())
+            && label_is_ipv4_part(labels[i + 1].clone())
+            && label_is_ipv4_part(labels[i + 2].clone())
+            && label_is_ipv4_part(labels[i + 3].clone())
+            && host_is_private(quad) {
+            return true
+        }
+        i = i + 1
+    }
+    // Dashed form in one label: 127-0-0-1.<wildcard-dns>.
+    for label in labels {
+        let parts = label.split("-")
+        if parts.len() == 4 {
+            let quad = "${parts[0]}.${parts[1]}.${parts[2]}.${parts[3]}"
+            if label_is_ipv4_part(parts[0].clone())
+                && label_is_ipv4_part(parts[1].clone())
+                && label_is_ipv4_part(parts[2].clone())
+                && label_is_ipv4_part(parts[3].clone())
+                && host_is_private(quad) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// A server-supplied resource URI this layer will hand to a caller
+// as fetchable: https only (scheme case-insensitive, as browsers
+// read it), public host, no userinfo, no backslash/control/space/
+// non-ASCII bytes, well-formed percent-escapes that do not decode
+// to controls, port in 1..=65535 without leading zeros, and --
+// when the host is an IPv4 attempt -- only a canonical dotted
+// quad. Single-label hosts (https://intranet/) are refused: they
+// name internal search-domain hosts, never public resources.
+// file:/javascript:/data:/http: and private/metadata hosts are
+// refused (SSRF by resource_link), as are internal/reserved
+// namespaces and names embedding a private address
+// (127.0.0.1.nip.io). This judges the string only: a fetcher
+// must additionally pass every hop -- the first fetch and each
+// redirect -- through fetcher_hop_ok / valid_redirect_hop with
+// the addresses it actually resolved, then connect to a
+// validated address (pinning it, original host as SNI/Host),
+// never re-resolving the name at connect time (DNS rebinding).
+pub fn valid_resource_uri(uri: str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_RESOURCE_URI_BYTES { return false }
+    if !has_ascii_prefix_ci(uri, "https://") { return false }
+    // "@" is userinfo only inside the authority; a path/query "@"
+    // (https://example.com/path@x) names no different host.
+    let auth_end = uri.len()
+    let ai: u64 = 8
+    loop {
+        if ai >= uri.len() { break }
+        let ab = uri.byte(ai)
+        if ab == 47 || ab == 63 || ab == 35 { auth_end = ai; break }
+        ai = ai + 1
+    }
+    if uri[8..auth_end].contains("@") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= uri.len() { break }
+        let b = uri.byte(i)
+        // Controls, space, DEL, non-ASCII (percent-encode it),
+        // backslash (browsers read it as '/' in special schemes),
+        // and the RFC 3986 "unsafe" set: " < > ^ ` { | }
+        if b <= 32 || b >= 127 || b == 92 || b == 34 || b == 60
+            || b == 62 || b == 94 || b == 96 || b == 123
+            || b == 124 || b == 125 {
+            return false
+        }
+        i = i + 1
+    }
+    // Every percent-escape well-formed and none decoding to a
+    // control/NUL a downstream tool would act on.
+    if percent_decoded(uri).is_empty() { return false }
+    let host = host_of_url(uri)
+    if host.is_empty() || host_is_private(host) { return false }
+    if host_is_internal_name(host) { return false }
+    if !host.contains(".") && !host.contains(":") { return false }
+    if host_is_ipv4_attempt(host) {
+        // Only a canonical dotted quad may pass as an address;
+        // 127.1 / 0177.0.0.1 / 0x7f.0.0.1 / 2130706433 spellings
+        // are refused even when they name a public address,
+        // because not every resolver reads them the same way.
+        let labels = host.split(".")
+        if labels.len() != 4 { return false }
+        for label in labels {
+            if label.len() > 3 { return false }
+            if label.len() > 1 && label.starts_with("0") { return false }
+            let parsed: Option<i64> = try std.num.parse_i64(label)
+            let n = parsed ?? -1
+            if n < 0 || n > 255 { return false }
+        }
+    }
+    // Port, when present: digits (host_of_url), in range, and no
+    // leading zeros (0443 is read as 443 by some stacks, refused
+    // here rather than reinterpreted). host_of_url has already
+    // rejected a second colon / malformed bracket tail.
+    let rest = uri[8..uri.len()].clone()
+    let end = rest.len()
+    let j: u64 = 0
+    loop {
+        if j >= rest.len() { break }
+        let b = rest.byte(j)
+        if b == 47 || b == 63 || b == 35 { end = j; break }
+        j = j + 1
+    }
+    let authority = rest[0..end].clone()
+    let port = ""
+    if authority.starts_with("[") {
+        let close = authority.len()
+        let k: u64 = 0
+        loop {
+            if k >= authority.len() { break }
+            if authority.byte(k) == 93 { close = k; break }
+            k = k + 1
+        }
+        if close + 1 < authority.len() {
+            port = authority[close + 2..authority.len()].clone()
+        }
+    } else if authority.contains(":") {
+        let parts = authority.split(":")
+        if parts.len() != 2 { return false }
+        port = parts[1].clone()
+    }
+    if !port.is_empty() {
+        if port.len() > 5 { return false }
+        if port.len() > 1 && port.starts_with("0") { return false }
+        let parsed: Option<i64> = try std.num.parse_i64(port)
+        let n = parsed ?? -1
+        if n < 1 || n > 65535 { return false }
+    }
+    true
+}
+
+// ---------- fetcher contract: DNS rebinding + redirects ----------
+// No fetcher exists in this package; these are the checks a
+// fetcher MUST apply so the string judgement above cannot be
+// undone by resolution or by a redirect (ethical-hacking.md SSRF
+// checklist: validate the DNS result, not only the host string;
+// revalidate every redirect hop against the same rules).
+// Contract: resolve once, pass ALL resolved addresses here, and
+// only then connect -- to one of those validated addresses, with
+// the URI host as TLS SNI / Host. Re-resolving at connect time,
+// or connecting when this returns false, voids the guarantee.
+
+// One resolved address a fetcher may connect to: a canonical
+// public IP literal only. DNS names, non-canonical IPv4
+// spellings, embedded-IPv4 IPv6 forms, and every private /
+// loopback / link-local / metadata / reserved range refuse --
+// a resolver answer is untrusted input, not proof of safety.
+pub fn valid_resolved_address(addr: str) -> bool {
+    if addr.is_empty() || addr.len() > 45 { return false }
+    let a = lower_ascii(addr)
+    if a.contains(":") {
+        // IPv6: strict group shape first (host_is_private only
+        // judges the leading groups), then the range judgement.
+        if a.contains(".") || a.contains(":::") { return false }
+        if a.starts_with(":") && !a.starts_with("::") { return false }
+        if a.ends_with(":") && !a.ends_with("::") { return false }
+        let groups = a.split(":")
+        let empty: u64 = 0
+        let filled: u64 = 0
+        for group in groups {
+            if group.is_empty() {
+                empty = empty + 1
+            } else {
+                if ipv6_group_value(group.clone()) < 0 { return false }
+                filled = filled + 1
+            }
+        }
+        if empty == 0 && filled != 8 { return false }
+        if empty > 0 && (empty > 2 || filled > 7) { return false }
+        return !host_is_private(a)
+    }
+    // IPv4: canonical dotted quad, public range only.
+    let labels = a.split(".")
+    if labels.len() != 4 { return false }
+    for label in labels {
+        if !label_is_ipv4_part(label.clone()) { return false }
+        if label.len() > 3 { return false }
+        if label.len() > 1 && label.starts_with("0") { return false }
+    }
+    !host_is_private(a)
+}
+
+// One fetch hop, fully judged: the URI passes valid_resource_uri
+// AND every address the fetcher resolved for its host is a
+// public literal. An empty resolution refuses (fail closed: no
+// validated address, no connection). When the URI host is
+// itself an IP literal, the resolution must be exactly that
+// address -- a fetcher that "resolved" 8.8.8.8 to 127.0.0.1 is
+// rebinding, not resolving. A single private address among
+// public ones refuses the whole hop: happy-eyeballs must never
+// get to pick the private one.
+pub fn fetcher_hop_ok(uri: str, resolved: Vec<str>) -> bool {
+    if !valid_resource_uri(uri) { return false }
+    if resolved.is_empty() || resolved.len() > MAX_RESOLVED_ADDRESSES {
+        return false
+    }
+    for addr in resolved {
+        if !valid_resolved_address(addr.clone()) { return false }
+    }
+    let host = host_of_url(uri)
+    if host.contains(":") || host_is_ipv4_attempt(host) {
+        return resolved.len() == 1
+            && lower_ascii(resolved[0].clone()) == host
+    }
+    true
+}
+
+// One redirect hop (hop counts from 1, capped at
+// MAX_FETCH_REDIRECT_HOPS): the Location is revalidated exactly
+// like a first fetch, with the addresses resolved for THIS
+// hop's host. Absolute locations must be public https (an
+// http downgrade, scheme-relative //host, or file:/javascript:
+// Location refuses); a root-relative "/path" Location inherits
+// the current host and is judged with that host's fresh
+// resolution, so a same-host redirect cannot rebind either.
+// Other relative forms ("next", "?q=1") refuse here: the
+// fetcher absolutizes them against the current URI first, then
+// judges the absolute result with fetcher_hop_ok.
+pub fn valid_redirect_hop(
+    from_uri: str,
+    location: str,
+    resolved: Vec<str>,
+    hop: u64,
+) -> bool {
+    if hop < 1 || hop > MAX_FETCH_REDIRECT_HOPS { return false }
+    if !valid_resource_uri(from_uri) { return false }
+    if location.is_empty() || location.len() > MAX_RESOURCE_URI_BYTES {
+        return false
+    }
+    if has_ascii_prefix_ci(location, "https://") {
+        return fetcher_hop_ok(location, resolved)
+    }
+    if !location.starts_with("/") || location.starts_with("//") {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= location.len() { break }
+        let b = location.byte(i)
+        if b <= 32 || b >= 127 || b == 92 || b == 34 || b == 60
+            || b == 62 || b == 94 || b == 96 || b == 123
+            || b == 124 || b == 125 {
+            return false
+        }
+        i = i + 1
+    }
+    if percent_decoded(location).is_empty() { return false }
+    fetcher_hop_ok(from_uri, resolved)
+}
