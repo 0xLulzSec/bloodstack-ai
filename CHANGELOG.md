@@ -5,6 +5,36 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Audit/cap fix (API4 residual): audit record fields are
+  size-capped (event 64, tool/digest 128, detail 1024 bytes,
+  truncated with a marker) so `max_audit_records` bounds the
+  log's total size; malformed post-send `tools/call` results
+  are audited as `call_outcome_unknown`; a full audit log
+  refuses unaudited pinning and unaudited outcome-unknown
+  acknowledgement, and `call_tool_timed` reserves the deadline
+  record up front; `tools/list` `nextCursor` is capped at
+  8192 bytes. Scoped-path decoding is strict in round 1 and
+  tolerant in later rounds, so a legal literal-`%` filename
+  (`/data/100%25.txt`) passes while traversal hidden beside a
+  malformed later escape still refuses.
+- Audit fix (2026-12-31 report): MCP scoped-path traversal now
+  refuses a malformed percent escape in the first decode round
+  (later rounds decode valid escapes around malformed ones, so
+  `/data/%252e%252e/secret%25x` still resolves to `..`) and
+  raw/decoded NUL/control
+  bytes; `require_scoped` covers every argument leaf, so a
+  nested sibling beside the scoped pointer downgrades to human
+  approval; SSRF host classification covers CGNAT
+  100.64.0.0/10, benchmarking/documentation/reserved IPv4,
+  non-global IPv6 (`fd00:ec2::254`, mapped/NAT64/link-local),
+  and non-canonical IP spellings (`127.1`, `2130706433`,
+  octal/hex), and `resource_link` requires a public https host
+  without userinfo; `outcome_unknown` is set for every
+  post-send failure except a well-formed RPC error (parse
+  failures included, an RPC message containing "exceeds"
+  excluded); `call_tool_timed` charges only transport time
+  against `transport_deadline_ms`, never human approval wait.
+
 ### Fixed (fuzz/probe sweep, breaking where noted)
 
 - 16 seeded fuzz properties (`fuzz_tests.blood`) over the json,
@@ -40,6 +70,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   refusal, domain-separated approval digest, append-only audit log.
   Destructive/open-world/unannotated tools always need fresh
   approval; unlisted tools need explicit break-glass to pre-approve.
+- `policy_usage` table capped (`ClientConfig.max_policy_usage_entries`,
+  default 10000; 0 refuses every new `max_calls` pre-approval): a
+  full table downgrades a new pre-approval to fresh human approval,
+  never evicts (eviction would reset a budget) and never grows
+  without bound under distinct policies; existing entries keep
+  counting.
 - Strict tool-result parsing, `outputSchema` validation of
   `structuredContent`, `UntrustedText` provenance/delimiting,
   outcome-unknown retry blocking, idempotency keys,

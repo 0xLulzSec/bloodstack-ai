@@ -965,8 +965,137 @@ test "transport deadline exceeded marks outcome unknown" {
     let result = client.call_tool_timed(
         { req => mock.handle(req) }, policy_allow_list(["add"]), "add",
         "{\"a\":1,\"b\":2}", { _req => false },
-        { => readings.push(1); if readings.len() <= 1 { 1000 } else { 5000 } },
+        { => readings.push(1); if readings.len() <= 2 { 1000 } else { 5000 } },
         "n-deadline")
     assert err_text(result).contains("deadline exceeded")
     assert client.outcome_unknown
+}
+
+test "audit: mcp traversal require_scoped ssrf outcome_unknown" {
+    // Traversal hidden behind a malformed escape in decode
+    // round 2, and raw/decoded NUL, never pass a path scope.
+    let path_rule = scoped_allow_path("read_file", "/path", "/data/")
+    for bad in [
+        "/data/%252e%252e/secret%25x",
+        "/data/%2e%2e/secret",
+        "/data/ok%00.txt",
+        "/data/ok\u{0}.txt",
+        "/data/%252e%252e%252fsecret",
+    ] {
+        let args = match json_parse("{\"path\":${json_canonical(json_str(bad))}}") {
+            .Ok(v) => v, .Err(_) => Json.Null,
+        }
+        assert !scoped_rule_ok(path_rule.clone(), args, "{}", "")
+    }
+    let good_args = match json_parse("{\"path\":\"/data/ok.txt\"}") {
+        .Ok(v) => v, .Err(_) => Json.Null,
+    }
+    assert scoped_rule_ok(path_rule, good_args, "{}", "")
+
+    // SSRF spellings are private: CGNAT, cloud IPv6 metadata,
+    // short/hex/octal loopback, mapped and NAT64 forms.
+    for bad_url in [
+        "https://100.64.0.1/a.png",
+        "https://100.127.255.255/a.png",
+        "https://127.1/a.png",
+        "https://2130706433/a.png",
+        "https://0177.0.0.1/a.png",
+        "https://0x7f.0.0.1/a.png",
+        "https://198.18.0.1/a.png",
+        "https://[fd00:ec2::254]/a.png",
+    ] {
+        assert !valid_image_url(bad_url)
+    }
+    assert valid_image_url("https://8.8.8.8/a.png")
+    assert host_is_private("fd00:ec2::254")
+    assert host_is_private("::ffff:127.0.0.1")
+    assert host_is_private("64:ff9b::a9fe:a9fe")
+    assert host_is_private("fe80::1")
+    assert !host_is_private("2606:4700:4700::1111")
+
+    // require_scoped: a nested sibling beside the scoped pointer
+    // downgrades pre-approval to human approval.
+    let tool = "{\"name\":\"read_file\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"opts\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"evil\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"required\":[\"opts\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}}"
+    let mock = custom_mock(tool, "", "mock")
+    let client = Client.new(ClientConfig {})
+    assert client.initialize({ req => mock.handle(req) }) is .Ok(_)
+    assert client.list_tools({ req => mock.handle(req) }) is .Ok(_)
+    let policy = policy_scoped_allow(
+        [scoped_allow_path("read_file", "/opts/path", "/data/")])
+    let before = mock.requests.len()
+    let sibling = client.call_tool(
+        { req => mock.handle(req) }, policy.clone(), "read_file",
+        "{\"opts\":{\"path\":\"/data/ok.txt\",\"evil\":\"x\"}}",
+        { _req => false })
+    assert err_text(sibling).contains("not approved")
+    assert mock.requests.len() == before
+    let clean = client.call_tool(
+        { req => mock.handle(req) }, policy, "read_file",
+        "{\"opts\":{\"path\":\"/data/ok.txt\"}}", { _req => false })
+    assert clean is .Ok(_)
+
+    // outcome_unknown: a parse failure after sending blocks
+    // retry; a definite RPC error mentioning "exceeds" does not.
+    let routes = init_routes()
+    routes.push(("\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}]}}"))
+    routes.push(("\"method\":\"tools/call\"", "not json at all"))
+    let mock2 = MockServer.new(routes)
+    let client2 = Client.new(ClientConfig {})
+    assert client2.initialize({ req => mock2.handle(req) }) is .Ok(_)
+    assert client2.list_tools({ req => mock2.handle(req) }) is .Ok(_)
+    let garbled = client2.call_tool(
+        { req => mock2.handle(req) }, policy_allow_list(["add"]), "add",
+        "{\"a\":1,\"b\":2}", { _req => false })
+    assert err_text(garbled).contains("outcome unknown")
+    assert client2.outcome_unknown
+
+    let routes3 = init_routes()
+    routes3.push(("\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}]}}"))
+    routes3.push(("\"method\":\"tools/call\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"quota exceeds limit\"}}"))
+    let mock3 = MockServer.new(routes3)
+    let client3 = Client.new(ClientConfig {})
+    assert client3.initialize({ req => mock3.handle(req) }) is .Ok(_)
+    assert client3.list_tools({ req => mock3.handle(req) }) is .Ok(_)
+    let definite = client3.call_tool(
+        { req => mock3.handle(req) }, policy_allow_list(["add"]), "add",
+        "{\"a\":1,\"b\":2}", { _req => false })
+    assert err_text(definite).contains("exceeds")
+    assert !client3.outcome_unknown
+
+    // resource_link to a private/metadata host is refused.
+    let routes4 = init_routes()
+    routes4.push(("\"method\":\"tools/list\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${add_tool_json()}]}}"))
+    routes4.push(("\"method\":\"tools/call\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"resource_link\",\"uri\":\"https://169.254.169.254/latest\",\"name\":\"x\"}],\"isError\":false}}"))
+    let mock4 = MockServer.new(routes4)
+    let client4 = Client.new(ClientConfig {})
+    assert client4.initialize({ req => mock4.handle(req) }) is .Ok(_)
+    assert client4.list_tools({ req => mock4.handle(req) }) is .Ok(_)
+    let link = client4.call_tool(
+        { req => mock4.handle(req) }, policy_allow_list(["add"]), "add",
+        "{\"a\":1,\"b\":2}", { _req => false })
+    assert link is .Err(_)
+    assert client4.outcome_unknown
+
+    // Human approval wait is not transport latency.
+    let mock5 = mock_with_tools()
+    let client5 = Client.new(ClientConfig { transport_deadline_ms: 100 })
+    assert client5.initialize({ req => mock5.handle(req) }) is .Ok(_)
+    assert client5.list_tools({ req => mock5.handle(req) }) is .Ok(_)
+    // Clock: call start at 1000, then 999000 by the time the
+    // transport runs (the human took that long to approve);
+    // transport itself is instant, so no deadline verdict.
+    let readings = Vec.new<u64>()
+    let approved = client5.call_tool_timed(
+        { req => mock5.handle(req) }, policy_require_approval(), "add",
+        "{\"a\":1,\"b\":2}",
+        { _req => true },
+        { => readings.push(1); if readings.len() <= 1 { 1000 } else { 999000 } },
+        "n-approval-wait")
+    assert approved is .Ok(_)
+    assert !client5.outcome_unknown
 }

@@ -15,6 +15,23 @@ No release tag exists yet for this package (local development version 0.1.0), so
 Dep { name: "bloodstack_ai", source: .Path { path: "../bloodstack-ai" }, caps: [] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-ai` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-ai"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-ai/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 ## MCP client
 
 Transport is a closure: send one JSON-RPC message as text, return
@@ -221,6 +238,12 @@ nothing.
   refused), host, byte cap, and optional descriptor-digest binding;
   policies also carry `expires_at_ms` and `max_calls` (enforced via
   `call_tool_at` with a clock + nonce; nonce replay is refused).
+  Remembered `(policy, tool)` usage entries are capped
+  (`max_policy_usage_entries`, default 10000; 0 refuses every new
+  `max_calls` pre-approval): when full, a new pre-approval
+  downgrades to fresh human approval instead of evicting an entry
+  (eviction would reset its budget) or growing without bound;
+  existing entries keep counting.
   Destructive, open-world, or *unannotated* tools always need fresh
   human approval, even under `allow_all` — server hints can only
   raise, never lower, the approval bar. Unlisted tools cannot be
@@ -229,7 +252,11 @@ nothing.
 - **Approval digest** is domain-separated over server fingerprint,
   tool, descriptor, schema, canonical arguments, nonce, and expiry;
   every allow/deny/approve/completion decision is appended to
-  `client.audit_log()` (a full audit log refuses further calls).
+  `client.audit_log()` (a full audit log refuses further calls,
+  unaudited pinning, and unaudited outcome-unknown
+  acknowledgement; each record's fields are size-capped, and
+  malformed post-send results are audited as outcome-unknown).
+  `tools/list` pagination cursors are capped at 8192 bytes.
   Approval descriptions are control/bidi-escaped.
 - **Untrusted results**: tool text and server instructions are
   `UntrustedText` with provenance; use `.delimited()` before model
@@ -282,7 +309,7 @@ nothing.
 ## Tests
 
 ```bash
-blood test --release   # 68 tests: unit, 16 seeded fuzz properties, regressions
+blood test --release   # 91 tests: unit, 16 seeded fuzz properties, regressions
 blood test --release -k fuzz --seeds 0:512   # wider fuzz seed sweep
 cd examples && blood run    # demo: mock server, pinned tool, approved call, eval
 ```
