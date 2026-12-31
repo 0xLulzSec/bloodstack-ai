@@ -29,8 +29,24 @@ pub struct ClientConfig {
     // When false (default), calling a tool the server did not
     // advertise in tools/list is refused before approval.
     allow_unlisted_tools: bool = false,
+    // Break-glass: only with this AND allow_unlisted_tools may a
+    // pre-approval policy run an unlisted (schema-unvalidated) tool.
+    // Every such call is audited. Default false: unlisted tools can
+    // only run after a fresh human approval.
+    break_glass_unlisted: bool = false,
+    // Explicit opt-in to empty/permissive ({}) tool schemas.
+    allow_permissive_schema: bool = false,
+    // Endpoint identity bound into descriptor/server pins and the
+    // approval digest (e.g. "stdio:/usr/bin/srv" or an https URL).
+    server_endpoint: str = "",
     max_tools: u64 = 10000,
     max_pages: u64 = 100,
+    // Response size cap enforced before parsing (the transport must
+    // also bound its own allocation; see README limits).
+    max_response_bytes: u64 = 1048576,
+    max_result_text_bytes: u64 = 262144,
+    max_audit_records: u64 = 10000,
+    approval_ttl_ms: u64 = 300000,
 }
 
 pub struct Tool {
@@ -40,6 +56,14 @@ pub struct Tool {
     output_schema: Option<Json> = .None,
     // Canonical JSON of the annotations object, "" when absent.
     annotations_json: str = "",
+    annotations_present: bool = false,
+    read_only_hint: bool = false,
+    destructive_hint: bool = false,
+    open_world_hint: bool = false,
+    // Canonical JSON of the entire advertised descriptor; descriptor
+    // pins hash this, so ANY field change (description, annotations,
+    // outputSchema, future fields) is a pin mismatch.
+    raw_canonical: str = "",
 }
 
 pub struct ServerInfo {
@@ -49,6 +73,21 @@ pub struct ServerInfo {
     // Canonical JSON of the capabilities object, "{}" when absent.
     capabilities_json: str = "{}",
     instructions: str = "",
+    // Instructions are server-supplied untrusted data, never system
+    // instructions; use instructions_untrusted.delimited() in context.
+    instructions_untrusted: UntrustedText = UntrustedText {},
+    // Canonical JSON of the whole initialize result (server pin input).
+    raw_canonical: str = "",
+    fingerprint: str = "",
+}
+
+pub struct AuditRecord {
+    seq: u64 = 0,
+    event: str = "",
+    tool: str = "",
+    digest: str = "",
+    detail: str = "",
+    now_ms: u64 = 0,
 }
 
 pub struct Client {
@@ -60,6 +99,48 @@ pub struct Client {
     tools_listed: bool = false,
     pins: Vec<SchemaPin> = [],
     enforce_pins: bool = false,
+    descriptor_pins: Vec<DescriptorPin> = [],
+    enforce_descriptor_pins: bool = false,
+    server_pin: Option<ServerPin> = .None,
+    // Set by notify_tools_list_changed: calls are refused until a
+    // fresh list_tools re-verifies pins.
+    tools_stale: bool = false,
+    audit: Vec<AuditRecord> = [],
+    audit_seq: u64 = 0,
+    used_nonces: Vec<str> = [],
+    // (policy-fingerprint|tool, pre-approved calls used)
+    policy_usage: Vec<(str, u64)> = [],
+    // A tools/call transport failure may mean the tool already ran:
+    // further calls are blocked until a human acknowledges.
+    outcome_unknown: bool = false,
+}
+
+fn Client.record_audit(mut c: Client, event: str, tool: str, digest: str, detail: str, now_ms: u64) {
+    c.audit_seq = c.audit_seq + 1
+    if c.audit.len() < c.config.max_audit_records {
+        c.audit.push(AuditRecord {
+            seq: c.audit_seq,
+            event: event.clone(),
+            tool: escape_for_display(tool),
+            digest: digest.clone(),
+            detail: escape_for_display(detail),
+            now_ms,
+        })
+    }
+}
+
+pub fn Client.audit_log(c: Client) -> Vec<AuditRecord> {
+    c.audit.clone()
+}
+
+pub fn Client.acknowledge_outcome_unknown(mut c: Client) {
+    c.outcome_unknown = false
+    c.record_audit("outcome_unknown_acknowledged", "", "", "human acknowledged", 0)
+}
+
+pub fn Client.notify_tools_list_changed(mut c: Client) {
+    c.tools_stale = true
+    c.record_audit("tools_list_changed", "", "", "calls blocked until re-list", 0)
 }
 
 pub fn Client.new(config: ClientConfig) -> Client {
@@ -72,12 +153,112 @@ pub fn Client.with_pins(config: ClientConfig, pins: Vec<SchemaPin>) -> Client {
     Client { config: config.clone(), pins: pins.clone(), enforce_pins: true }
 }
 
+// Descriptor pin v2: hashes the ENTIRE advertised tool descriptor
+// (name, description, inputSchema, outputSchema, annotations, and
+// any future fields) bound to the server fingerprint. Changing only
+// the description is a mismatch (rug-pull defence).
+pub struct DescriptorPin {
+    name: str = "",
+    canonical: str = "",
+    digest: str = "",
+    mac: str = "",
+}
+
+pub struct ServerPin {
+    canonical: str = "",
+    digest: str = "",
+    mac: str = "",
+}
+
+pub fn server_fingerprint(endpoint: str, server: ServerInfo) -> str {
+    sha256_hex("bloodstack-server-v2\u{0}${endpoint}\u{0}${server.raw_canonical}")
+}
+
+pub fn pin_descriptor(tool: Tool, fingerprint: str) -> DescriptorPin {
+    let canonical = "bloodstack-descriptor-v2\u{0}${fingerprint}\u{0}${tool.raw_canonical}"
+    DescriptorPin {
+        name: tool.name.clone(),
+        canonical: canonical.clone(),
+        digest: sha256_hex(canonical),
+    }
+}
+
+pub fn pin_descriptor_mac(tool: Tool, fingerprint: str, key: str) -> DescriptorPin {
+    let pin = pin_descriptor(tool, fingerprint)
+    pin.mac = hmac_sha256_hex(key, pin.canonical)
+    pin
+}
+
+pub fn DescriptorPin.intact(pin: DescriptorPin) -> bool {
+    !pin.name.is_empty() && sha256_hex(pin.canonical) == pin.digest
+}
+
+pub fn DescriptorPin.intact_with_key(pin: DescriptorPin, key: str) -> bool {
+    pin.intact() && !pin.mac.is_empty()
+        && pin.mac == hmac_sha256_hex(key, pin.canonical)
+}
+
+pub fn pin_server(endpoint: str, server: ServerInfo) -> ServerPin {
+    let canonical = "bloodstack-server-pin-v2\u{0}${endpoint}\u{0}${server.raw_canonical}"
+    ServerPin { canonical: canonical.clone(), digest: sha256_hex(canonical) }
+}
+
+pub fn pin_server_mac(endpoint: str, server: ServerInfo, key: str) -> ServerPin {
+    let pin = pin_server(endpoint, server)
+    pin.mac = hmac_sha256_hex(key, pin.canonical)
+    pin
+}
+
+pub fn ServerPin.intact(pin: ServerPin) -> bool {
+    sha256_hex(pin.canonical) == pin.digest
+}
+
+pub fn ServerPin.intact_with_key(pin: ServerPin, key: str) -> bool {
+    pin.intact() && !pin.mac.is_empty()
+        && pin.mac == hmac_sha256_hex(key, pin.canonical)
+}
+
+pub fn Client.with_descriptor_pins(
+    config: ClientConfig,
+    server_pin: ServerPin,
+    pins: Vec<DescriptorPin>,
+) -> Client {
+    Client {
+        config: config.clone(),
+        descriptor_pins: pins.clone(),
+        enforce_descriptor_pins: true,
+        server_pin: .Some(server_pin.clone()),
+    }
+}
+
 // ---------- approval gate ----------
 
 pub enum Decision {
     Allow
     Deny(str)
     NeedsApproval(str)
+}
+
+// One pre-approval constraint: the argument at JSON pointer
+// `pointer` (e.g. "/path") must be a string starting with `prefix`
+// and/or naming host `host` (exact or "*.example.com"); canonical
+// arguments must fit `max_bytes` (0 = no cap). descriptor_digest,
+// when set, binds the rule to one pinned descriptor.
+pub struct ScopedAllow {
+    tool: str = "",
+    pointer: str = "",
+    prefix: str = "",
+    host: str = "",
+    max_bytes: u64 = 0,
+    descriptor_digest: str = "",
+}
+
+pub fn scoped_allow_path(tool: str, pointer: str, prefix: str) -> ScopedAllow {
+    ScopedAllow { tool: tool.clone(), pointer: pointer.clone(), prefix: prefix.clone() }
+}
+
+pub fn scoped_allow_host(tool: str, pointer: str, host: str) -> ScopedAllow {
+    ScopedAllow { tool: tool.clone(), pointer: pointer.clone(), host: host.clone() }
 }
 
 pub struct ApprovalPolicy {
@@ -91,6 +272,116 @@ pub struct ApprovalPolicy {
     deny: Vec<str> = [],
     // Tools that always need a human yes, even under allow_all.
     require: Vec<str> = [],
+    // Argument-scoped pre-approval rules. When any rule names a tool,
+    // plain allow-listing no longer suffices for that tool: every
+    // rule for it must pass.
+    scoped: Vec<ScopedAllow> = [],
+    // When true, pre-approval requires at least one scoped rule.
+    require_scoped: bool = false,
+    // Pre-approval expiry (unix ms); 0 = no expiry. Enforced only
+    // via call_tool_at with a real clock reading.
+    expires_at_ms: u64 = 0,
+    // Max pre-approved calls per tool under this policy; 0 = no cap.
+    max_calls: u64 = 0,
+}
+
+pub fn policy_scoped_allow(rules: Vec<ScopedAllow>) -> ApprovalPolicy {
+    let names = Vec.new<str>()
+    for rule in rules {
+        if !names.contains(rule.tool) { names.push(rule.tool.clone()) }
+    }
+    ApprovalPolicy {
+        mode: "allow_list",
+        allow: names,
+        scoped: rules.clone(),
+        require_scoped: true,
+    }
+}
+
+// Construction-time validation: unknown modes and malformed scoped
+// rules are refused instead of silently widening pre-approval.
+pub fn validate_policy(policy: ApprovalPolicy) -> Result<(), str> {
+    let modes: Vec<str> = ["require_approval", "allow_list", "deny_all", "allow_all"]
+    if !modes.contains(policy.mode) {
+        return .Err("unknown approval policy mode: ${escape_for_display(policy.mode)}")
+    }
+    for rule in policy.scoped {
+        if !valid_tool_name(rule.tool) {
+            return .Err("scoped rule has an invalid tool name")
+        }
+        if rule.pointer.is_empty() || !rule.pointer.starts_with("/") {
+            return .Err("scoped rule pointer must be a JSON pointer like /path")
+        }
+        if rule.prefix.is_empty() && rule.host.is_empty() && rule.max_bytes == 0 {
+            return .Err("scoped rule for ${rule.tool} constrains nothing")
+        }
+        if rule.prefix.contains("..") {
+            return .Err("scoped rule prefix must not contain ..")
+        }
+    }
+    .Ok(())
+}
+
+fn json_pointer_get(root: Json, pointer: str) -> Option<Json> {
+    let current = root.clone()
+    let parts = pointer.split("/")
+    let i: u64 = 1
+    loop {
+        if i >= parts.len() { break }
+        let key = parts[i].replace("~1", "/").replace("~0", "~")
+        let next = current.get(key)
+        if next is .None { return .None }
+        current = next ?? Json.Null
+        i = i + 1
+    }
+    .Some(current)
+}
+
+fn host_of_url(value: str) -> str {
+    let rest = value.clone()
+    if rest.starts_with("https://") { rest = rest[8..rest.len()].clone() }
+    else if rest.starts_with("http://") { rest = rest[7..rest.len()].clone() }
+    else { return "" }
+    let end = rest.len()
+    let i: u64 = 0
+    loop {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 || b == 58 || b == 64 { end = i; break }
+        i = i + 1
+    }
+    rest[0..end].clone()
+}
+
+fn scoped_rule_ok(rule: ScopedAllow, args: Json, canonical_args: str, descriptor_digest: str) -> bool {
+    if !rule.descriptor_digest.is_empty() && rule.descriptor_digest != descriptor_digest {
+        return false
+    }
+    if rule.max_bytes > 0 && canonical_args.len() > rule.max_bytes { return false }
+    let node = json_pointer_get(args, rule.pointer)
+    if node is .None { return false }
+    let value = (node ?? Json.Null).as_str()
+    if value is .None { return false }
+    let text = value ?? ""
+    if !rule.prefix.is_empty() {
+        if !text.starts_with(rule.prefix) { return false }
+        if text.contains("/../") || text.ends_with("/..") || text.contains("\\") {
+            return false
+        }
+    }
+    if !rule.host.is_empty() {
+        let host = host_of_url(text)
+        if host.is_empty() { return false }
+        if rule.host.starts_with("*.") {
+            let suffix = rule.host[1..rule.host.len()].clone()
+            if !host.ends_with(suffix) || host == suffix[1..suffix.len()].clone() {
+                return false
+            }
+        } else if host != rule.host {
+            return false
+        }
+    }
+    true
 }
 
 pub fn policy_require_approval() -> ApprovalPolicy {
@@ -144,6 +435,16 @@ pub struct ApprovalRequest {
     arguments_digest: str = "",
     // SHA-256 of the tool's canonical input schema, "" if unlisted.
     schema_digest: str = "",
+    descriptor_digest: str = "",
+    server_fingerprint: str = "",
+    annotations_json: str = "",
+    nonce: str = "",
+    expires_at_ms: u64 = 0,
+    // Domain-separated digest over version, server fingerprint, tool,
+    // descriptor, schema, arguments, nonce, and expiry. The same
+    // arguments for another tool/server produce a different digest,
+    // so a cached/logged approval cannot replay across contexts.
+    approval_digest: str = "",
 }
 
 // ---------- JSON-RPC envelope ----------
@@ -194,11 +495,24 @@ pub fn parse_response(text: str, expected_id: u64) -> Result<Json, str> {
         return .Err("response has both result and error")
     }
     if error is .Some(e) {
+        if !(e is .Obj(_)) { return .Err("rpc error must be an object") }
         let code = e.get("code")
         let message = e.get("message")
-        let code_text = if code is .Some(c) { json_canonical(c) } else { "?" }
-        let message_text = if message is .Some(m) { m.as_str() ?? "" } else { "" }
-        return .Err("rpc error ${code_text}: ${message_text}")
+        if code is .None || message is .None {
+            return .Err("rpc error needs code and message")
+        }
+        let code_node = code ?? Json.Null
+        if !json_number_is_integer(code_node) {
+            return .Err("rpc error code must be an integer")
+        }
+        let message_text = (message ?? Json.Null).as_str()
+        if message_text is .None {
+            return .Err("rpc error message must be a string")
+        }
+        // Server error text is untrusted: escape controls, cap length.
+        let safe = escape_for_display(message_text ?? "")
+        if safe.len() > 512 { safe = safe[0..512].clone() }
+        return .Err("rpc error ${json_canonical(code_node)}: ${safe}")
     }
     if result is .None { return .Err("response has neither result nor error") }
     .Ok(result ?? Json.Null)
@@ -215,7 +529,10 @@ fn Client.request(
     let wire = build_request(id, method, params)
     let reply = match transport(wire) {
         .Ok(v) => v,
-        .Err(m) => return .Err("transport failed for ${method}: ${m}"),
+        .Err(m) => return .Err("transport failed for ${method}: ${escape_for_display(m)}"),
+    }
+    if reply.len() > c.config.max_response_bytes {
+        return .Err("response for ${method} exceeds ${c.config.max_response_bytes} bytes")
     }
     parse_response(reply, id)
 }
@@ -263,29 +580,63 @@ pub fn Client.initialize(
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    if !(result is .Obj(_)) {
+        return .Err("initialize result must be an object")
+    }
     let version_node = result.get("protocolVersion")
     if version_node is .None {
         return .Err("initialize result has no protocolVersion")
     }
     let version = (version_node ?? Json.Null).as_str() ?? ""
     if !supported_protocol_versions().contains(version) {
-        return .Err("server chose unsupported protocol version: ${version}")
+        return .Err("server chose unsupported protocol version: ${escape_for_display(version)}")
     }
     let info = ServerInfo { protocol_version: version }
     let server_node = result.get("serverInfo")
     if server_node is .Some(s) {
+        if !(s is .Obj(_)) { return .Err("serverInfo must be an object") }
         let name_node = s.get("name")
-        if name_node is .Some(n) { info.name = n.as_str() ?? "" }
+        if name_node is .Some(n) {
+            let parsed = n.as_str()
+            if parsed is .None { return .Err("serverInfo.name must be a string") }
+            info.name = parsed ?? ""
+        }
         let version_node2 = s.get("version")
-        if version_node2 is .Some(n) { info.version = n.as_str() ?? "" }
+        if version_node2 is .Some(n) {
+            let parsed = n.as_str()
+            if parsed is .None { return .Err("serverInfo.version must be a string") }
+            info.version = parsed ?? ""
+        }
     }
     let caps_node = result.get("capabilities")
     if caps_node is .Some(caps) {
+        if !(caps is .Obj(_)) { return .Err("capabilities must be an object") }
         info.capabilities_json = json_canonical(caps)
     }
     let instructions_node = result.get("instructions")
     if instructions_node is .Some(n) {
-        info.instructions = n.as_str() ?? ""
+        let parsed = n.as_str()
+        if parsed is .None { return .Err("instructions must be a string") }
+        if (parsed ?? "").len() > 16384 {
+            return .Err("instructions exceed 16384 bytes")
+        }
+        info.instructions = parsed ?? ""
+    }
+    info.raw_canonical = json_canonical(result)
+    info.fingerprint = server_fingerprint(c.config.server_endpoint, info)
+    info.instructions_untrusted = UntrustedText {
+        text: info.instructions.clone(),
+        source: "mcp-server-instructions",
+        server_fingerprint: info.fingerprint.clone(),
+    }
+    if c.server_pin is .Some(pin) {
+        if !pin.intact() {
+            return .Err("stored server pin is corrupt")
+        }
+        if pin_server(c.config.server_endpoint, info).digest != pin.digest {
+            c.record_audit("server_pin_mismatch", "", pin.digest, info.fingerprint, 0)
+            return .Err("server pin mismatch: identity/instructions/capabilities changed; re-pin after human review")
+        }
     }
     match c.notify(transport, "notifications/initialized", json_obj([])) {
         .Ok(_) => {},
@@ -310,11 +661,16 @@ pub fn Client.ping(
     }
 }
 
-fn parse_tool(node: Json) -> Result<Tool, str> {
+fn parse_tool(node: Json, allow_permissive: bool) -> Result<Tool, str> {
+    if !(node is .Obj(_)) { return .Err("advertised tool must be an object") }
     let name_node = node.get("name")
     if name_node is .None { return .Err("advertised tool has no name") }
-    let name = (name_node ?? Json.Null).as_str() ?? ""
-    if name.is_empty() { return .Err("advertised tool has an empty name") }
+    let name_value = (name_node ?? Json.Null).as_str()
+    if name_value is .None { return .Err("advertised tool name must be a string") }
+    let name = name_value ?? ""
+    if !valid_tool_name(name) {
+        return .Err("advertised tool name is invalid: ${escape_for_display(name)}")
+    }
     let schema_node = node.get("inputSchema")
     if schema_node is .None {
         return .Err("tool ${name} has no inputSchema")
@@ -323,21 +679,75 @@ fn parse_tool(node: Json) -> Result<Tool, str> {
     if !(schema is .Obj(_)) {
         return .Err("tool ${name} inputSchema must be an object")
     }
-    let tool = Tool { name: name.clone(), input_schema: schema }
+    let lint = lint_schema_mode(schema, allow_permissive)
+    if !lint.ok {
+        return .Err("tool ${name} inputSchema is invalid: ${std.text.join(lint.errors, "; ")}")
+    }
+    if !allow_permissive {
+        let type_node = schema.get("type")
+        let type_name = if type_node is .Some(t) { t.as_str() ?? "" } else { "" }
+        if type_name != "object" {
+            return .Err("tool ${name} inputSchema must declare type object")
+        }
+    }
+    let tool = Tool {
+        name: name.clone(),
+        input_schema: schema,
+        raw_canonical: json_canonical(node),
+    }
     let description_node = node.get("description")
     if description_node is .Some(d) {
-        tool.description = d.as_str() ?? ""
+        let parsed = d.as_str()
+        if parsed is .None {
+            return .Err("tool ${name} description must be a string")
+        }
+        if (parsed ?? "").len() > 8192 {
+            return .Err("tool ${name} description exceeds 8192 bytes")
+        }
+        tool.description = parsed ?? ""
+    }
+    let title_node = node.get("title")
+    if title_node is .Some(t) {
+        if t.as_str() is .None {
+            return .Err("tool ${name} title must be a string")
+        }
     }
     let output_node = node.get("outputSchema")
     if output_node is .Some(o) {
         if !(o is .Obj(_)) {
             return .Err("tool ${name} outputSchema must be an object")
         }
+        let out_lint = lint_schema_mode(o, allow_permissive)
+        if !out_lint.ok {
+            return .Err("tool ${name} outputSchema is invalid: ${std.text.join(out_lint.errors, "; ")}")
+        }
         tool.output_schema = .Some(o)
     }
     let annotations_node = node.get("annotations")
     if annotations_node is .Some(a) {
+        if !(a is .Obj(_)) {
+            return .Err("tool ${name} annotations must be an object")
+        }
+        tool.annotations_present = true
         tool.annotations_json = json_canonical(a)
+        for hint in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            let hint_node = a.get(hint)
+            if hint_node is .Some(h) {
+                let parsed = h.as_bool()
+                if parsed is .None {
+                    return .Err("tool ${name} annotation ${hint} must be a boolean")
+                }
+                if hint == "readOnlyHint" { tool.read_only_hint = parsed ?? false }
+                if hint == "destructiveHint" { tool.destructive_hint = parsed ?? false }
+                if hint == "openWorldHint" { tool.open_world_hint = parsed ?? false }
+            }
+        }
+        let ann_title = a.get("title")
+        if ann_title is .Some(t) {
+            if t.as_str() is .None {
+                return .Err("tool ${name} annotation title must be a string")
+            }
+        }
     }
     .Ok(tool)
 }
@@ -356,6 +766,7 @@ pub fn Client.list_tools(
     }
     let collected = Vec.new<Tool>()
     let cursor = ""
+    let seen_cursors = Vec.new<str>()
     let pages: u64 = 0
     loop {
         if pages >= c.config.max_pages {
@@ -378,7 +789,7 @@ pub fn Client.list_tools(
         match tools_node ?? Json.Null {
             .Arr(items) => {
                 for item in items {
-                    let tool = match parse_tool(item) {
+                    let tool = match parse_tool(item, c.config.allow_permissive_schema) {
                         .Ok(t) => t,
                         .Err(m) => return .Err(m),
                     }
@@ -397,12 +808,47 @@ pub fn Client.list_tools(
         }
         let next_node = result.get("nextCursor")
         if next_node is .None { break }
-        let next = (next_node ?? Json.Null).as_str() ?? ""
-        if next.is_empty() { break }
-        if next == cursor {
-            return .Err("tools/list repeated its cursor")
+        let next_value = (next_node ?? Json.Null).as_str()
+        if next_value is .None {
+            return .Err("tools/list nextCursor must be a string")
         }
+        let next = next_value ?? ""
+        if next.is_empty() { break }
+        if next == cursor || seen_cursors.contains(next) {
+            return .Err("tools/list cursor cycle detected")
+        }
+        seen_cursors.push(next.clone())
         cursor = next
+    }
+    if c.enforce_descriptor_pins {
+        let added = Vec.new<str>()
+        let removed = Vec.new<str>()
+        let changed = Vec.new<str>()
+        let seen_names = Vec.new<str>()
+        for tool in collected {
+            seen_names.push(tool.name.clone())
+            let found = false
+            for pin in c.descriptor_pins {
+                if pin.name == tool.name {
+                    found = true
+                    if !pin.intact() {
+                        return .Err("stored descriptor pin is corrupt for: ${pin.name}")
+                    }
+                    if pin_descriptor(tool, c.server.fingerprint).digest != pin.digest {
+                        changed.push(tool.name.clone())
+                    }
+                }
+            }
+            if !found { added.push(tool.name.clone()) }
+        }
+        for pin in c.descriptor_pins {
+            if !seen_names.contains(pin.name) { removed.push(pin.name.clone()) }
+        }
+        if !added.is_empty() || !removed.is_empty() || !changed.is_empty() {
+            c.record_audit("descriptor_pin_mismatch", "", "",
+                "added=${std.text.join(added, ",")} removed=${std.text.join(removed, ",")} changed=${std.text.join(changed, ",")}", 0)
+            return .Err("descriptor pin mismatch (added: ${std.text.join(added, ", ")}; removed: ${std.text.join(removed, ", ")}; changed: ${std.text.join(changed, ", ")}); re-pin after human review")
+        }
     }
     if c.enforce_pins {
         let current = Vec.new<(str, Json)>()
@@ -416,15 +862,25 @@ pub fn Client.list_tools(
     }
     c.tools = collected.clone()
     c.tools_listed = true
+    c.tools_stale = false
     .Ok(collected)
 }
 
 // Pin the currently listed tools and enforce the pins on every
-// later list_tools. Persist the returned pins wherever you keep
-// configuration; feed them back via Client.with_pins.
-pub fn Client.pin_current_tools(mut c: Client) -> Result<Vec<SchemaPin>, str> {
+// later list_tools. First pinning is trust-on-first-use, so the
+// caller must pass the server fingerprint they verified out-of-band
+// (displayed by their UI); a mismatch refuses to pin. Persist the
+// returned pins wherever you keep configuration; feed them back via
+// Client.with_pins / Client.with_descriptor_pins.
+pub fn Client.pin_current_tools(
+    mut c: Client,
+    confirmed_fingerprint: str,
+) -> Result<Vec<SchemaPin>, str> {
     if !c.tools_listed {
         return .Err("list tools before pinning them")
+    }
+    if confirmed_fingerprint.is_empty() || confirmed_fingerprint != c.server.fingerprint {
+        return .Err("first pin requires out-of-band confirmation of server fingerprint ${c.server.fingerprint}")
     }
     let pins = Vec.new<SchemaPin>()
     for tool in c.tools {
@@ -432,7 +888,33 @@ pub fn Client.pin_current_tools(mut c: Client) -> Result<Vec<SchemaPin>, str> {
     }
     c.pins = pins.clone()
     c.enforce_pins = true
+    c.record_audit("tools_pinned", "", c.server.fingerprint, "schema pins", 0)
     .Ok(pins)
+}
+
+// Pin v2: full descriptors + server identity. Preferred over
+// pin_current_tools; description/annotation/outputSchema/instruction
+// changes all become mismatches.
+pub fn Client.pin_current_descriptors(
+    mut c: Client,
+    confirmed_fingerprint: str,
+) -> Result<(ServerPin, Vec<DescriptorPin>), str> {
+    if !c.tools_listed {
+        return .Err("list tools before pinning them")
+    }
+    if confirmed_fingerprint.is_empty() || confirmed_fingerprint != c.server.fingerprint {
+        return .Err("first pin requires out-of-band confirmation of server fingerprint ${c.server.fingerprint}")
+    }
+    let pins = Vec.new<DescriptorPin>()
+    for tool in c.tools {
+        pins.push(pin_descriptor(tool, c.server.fingerprint))
+    }
+    let server_pin = pin_server(c.config.server_endpoint, c.server)
+    c.descriptor_pins = pins.clone()
+    c.enforce_descriptor_pins = true
+    c.server_pin = .Some(server_pin.clone())
+    c.record_audit("tools_pinned", "", c.server.fingerprint, "descriptor pins v2", 0)
+    .Ok((server_pin, pins))
 }
 
 pub fn Client.find_tool(c: Client, name: str) -> Option<Tool> {
@@ -446,11 +928,15 @@ pub struct ToolResult {
     // True when the server reported a tool-level error. That is a
     // normal result for the model to see, not a client failure.
     is_error: bool = false,
-    // Text content parts joined with newlines.
+    // Text content parts joined with newlines. UNTRUSTED data: use
+    // text_untrusted.delimited() before putting it in model context,
+    // and require fresh approval for consequential follow-up actions.
     text: str = "",
+    text_untrusted: UntrustedText = UntrustedText {},
     // Canonical JSON of the content array.
     content_json: str = "[]",
-    // Canonical JSON of structuredContent, "" when absent.
+    // Canonical JSON of structuredContent, "" when absent. Validated
+    // against outputSchema when the tool declares one.
     structured_json: str = "",
     // Canonical JSON of the whole result object.
     raw_json: str = "{}",
@@ -467,11 +953,42 @@ pub fn Client.call_tool(
     arguments_json: str,
     approver: (ApprovalRequest) -> bool,
 ) -> Result<ToolResult, str> {
+    c.call_tool_at(transport, policy, name, arguments_json, approver, 0, "")
+}
+
+// call_tool with a caller clock reading (unix ms) and an approval
+// nonce. Policy expiry and approval expiry are enforced against
+// now_ms; a nonce may be used for at most one approved call.
+pub fn Client.call_tool_at(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+    policy: ApprovalPolicy,
+    name: str,
+    arguments_json: str,
+    approver: (ApprovalRequest) -> bool,
+    now_ms: u64,
+    nonce: str,
+) -> Result<ToolResult, str> {
     match c.require_initialized() {
         .Ok(_) => {},
         .Err(m) => return .Err(m),
     }
-    if name.is_empty() { return .Err("tool name is empty") }
+    if c.tools_stale {
+        return .Err("tools/list changed; re-list and re-verify pins before calling")
+    }
+    if c.outcome_unknown {
+        return .Err("previous tool call outcome is unknown; human must acknowledge before retrying")
+    }
+    if c.audit.len() >= c.config.max_audit_records {
+        return .Err("audit log is full; refusing unaudited tool call")
+    }
+    match validate_policy(policy) {
+        .Ok(_) => {},
+        .Err(m) => return .Err("invalid approval policy: ${m}"),
+    }
+    if !valid_tool_name(name) {
+        return .Err("tool name is invalid: ${escape_for_display(name)}")
+    }
     let args = match json_parse(arguments_json) {
         .Ok(v) => v,
         .Err(m) => return .Err("tool arguments are not valid json: ${m}"),
@@ -482,11 +999,25 @@ pub fn Client.call_tool(
     let tool_node = c.find_tool(name)
     let description = ""
     let schema_digest = ""
+    let descriptor_digest = ""
+    let annotations_json = ""
+    let annotations_present = false
+    let destructive = false
+    let open_world = false
+    let output_schema = Option<Json>.None
     if tool_node is .Some(tool) {
-        description = tool.description.clone()
+        description = escape_for_display(tool.description)
         schema_digest = pin_schema(tool.name, tool.input_schema).digest
-        let check = validate(args, tool.input_schema)
+        descriptor_digest = pin_descriptor(tool, c.server.fingerprint).digest
+        annotations_json = tool.annotations_json.clone()
+        annotations_present = tool.annotations_present
+        destructive = tool.destructive_hint
+        open_world = tool.open_world_hint
+        output_schema = tool.output_schema.clone()
+        let check = validate_mode(args, tool.input_schema, c.config.allow_permissive_schema)
         if !check.ok {
+            c.record_audit("call_denied_schema", name, schema_digest,
+                std.text.join(check.errors, "; "), now_ms)
             return .Err(
                 "arguments for ${name} fail its input schema: ${std.text.join(check.errors, "; ")}",
             )
@@ -495,67 +1026,242 @@ pub fn Client.call_tool(
         return .Err("unknown tool (not in tools/list): ${name}")
     }
     let canonical_args = json_canonical(args)
+    let effective_nonce = if nonce.is_empty() {
+        "call-${c.next_id}"
+    } else {
+        nonce.clone()
+    }
+    if c.used_nonces.contains(effective_nonce) {
+        c.record_audit("call_denied_nonce_replay", name, "", effective_nonce, now_ms)
+        return .Err("approval nonce already used: ${escape_for_display(effective_nonce)}")
+    }
+    let expires_at_ms: u64 = if now_ms > 0 { now_ms + c.config.approval_ttl_ms } else { 0 }
+    let approval_digest = sha256_hex(
+        "bloodstack-approval-v2\u{0}${c.server.fingerprint}\u{0}${name}\u{0}${descriptor_digest}\u{0}${schema_digest}\u{0}${canonical_args}\u{0}${effective_nonce}\u{0}${expires_at_ms}",
+    )
     let request = ApprovalRequest {
         tool_name: name.clone(),
         description,
         arguments_json: canonical_args.clone(),
         arguments_digest: sha256_hex(canonical_args),
-        schema_digest,
+        schema_digest: schema_digest.clone(),
+        descriptor_digest: descriptor_digest.clone(),
+        server_fingerprint: c.server.fingerprint.clone(),
+        annotations_json,
+        nonce: effective_nonce.clone(),
+        expires_at_ms,
+        approval_digest: approval_digest.clone(),
     }
-    match policy.decide(name) {
-        .Allow => {},
-        .Deny(reason) => return .Err("tool call denied by approval policy: ${reason}"),
-        .NeedsApproval(_) => {
+    // Decide, then apply scoped/expiry/annotation/unlisted gates that
+    // can only downgrade Allow to NeedsApproval or Deny.
+    let decision = policy.decide(name)
+    if decision is .Allow {
+        let downgrade = ""
+        if tool_node is .None && !c.config.break_glass_unlisted {
+            downgrade = "unlisted tool cannot be pre-approved without break-glass"
+        }
+        if tool_node is .Some(_) && (!annotations_present || destructive || open_world) {
+            downgrade = "tool is destructive, open-world, or unannotated; fresh approval required"
+        }
+        if policy.expires_at_ms > 0 && (now_ms == 0 || now_ms > policy.expires_at_ms) {
+            downgrade = "pre-approval expired or clock unavailable"
+        }
+        let rules_for_tool: u64 = 0
+        for rule in policy.scoped {
+            if rule.tool == name {
+                rules_for_tool = rules_for_tool + 1
+                if !scoped_rule_ok(rule, args, canonical_args, descriptor_digest) {
+                    downgrade = "arguments outside scoped pre-approval for ${name}"
+                }
+            }
+        }
+        if policy.require_scoped && rules_for_tool == 0 {
+            downgrade = "pre-approval requires a scoped rule for ${name}"
+        }
+        if downgrade.is_empty() {
+            // max_calls accounting per policy fingerprint + tool.
+            if policy.max_calls > 0 {
+                let key = "${sha256_hex("${policy.mode}|${std.text.join(policy.allow, ",")}|${policy.expires_at_ms}|${policy.max_calls}")}|${name}"
+                let used: u64 = 0
+                let found = false
+                let idx: u64 = 0
+                loop {
+                    if idx >= c.policy_usage.len() { break }
+                    if c.policy_usage[idx].0 == key {
+                        found = true
+                        used = c.policy_usage[idx].1
+                        break
+                    }
+                    idx = idx + 1
+                }
+                if used >= policy.max_calls {
+                    downgrade = "pre-approval call budget exhausted for ${name}"
+                } else if found {
+                    c.policy_usage[idx] = (key, used + 1)
+                } else {
+                    c.policy_usage.push((key, 1))
+                }
+            }
+        }
+        if !downgrade.is_empty() {
+            decision = .NeedsApproval(downgrade)
+        }
+    }
+    match decision {
+        .Allow => {
+            c.record_audit("call_preapproved", name, approval_digest, canonical_args, now_ms)
+        },
+        .Deny(reason) => {
+            c.record_audit("call_denied_policy", name, approval_digest, reason, now_ms)
+            return .Err("tool call denied by approval policy: ${reason}")
+        },
+        .NeedsApproval(reason) => {
             if !approver(request) {
+                c.record_audit("call_not_approved", name, approval_digest, reason, now_ms)
                 return .Err("tool call not approved: ${name}")
             }
+            c.record_audit("call_approved", name, approval_digest, reason, now_ms)
         },
     }
+    c.used_nonces.push(effective_nonce.clone())
     let params = json_obj([
         ("name", json_str(name)),
         ("arguments", args),
+        ("_meta", json_obj([("idempotencyKey", json_str(effective_nonce))])),
     ])
     let result = match c.request(transport, "tools/call", params) {
         .Ok(v) => v,
-        .Err(m) => return .Err(m),
+        .Err(m) => {
+            // A transport failure after sending is ambiguous: the tool
+            // may already have executed. Block retries until a human
+            // acknowledges; an RPC error response is a definite outcome.
+            if m.starts_with("transport failed") || m.contains("exceeds") {
+                c.outcome_unknown = true
+                c.record_audit("call_outcome_unknown", name, approval_digest, m, now_ms)
+                return .Err("outcome unknown for ${name} (tool may have executed; retry blocked): ${m}")
+            }
+            c.record_audit("call_rpc_error", name, approval_digest, m, now_ms)
+            return .Err(m)
+        },
+    }
+    if !(result is .Obj(_)) {
+        c.outcome_unknown = true
+        return .Err("tools/call result must be an object (outcome unknown)")
     }
     let content_node = result.get("content")
     if content_node is .None {
-        return .Err("tools/call result has no content array")
+        c.outcome_unknown = true
+        return .Err("tools/call result has no content array (outcome unknown)")
     }
     let content = content_node ?? Json.Null
     if !(content is .Arr(_)) {
-        return .Err("tools/call content must be an array")
+        c.outcome_unknown = true
+        return .Err("tools/call content must be an array (outcome unknown)")
     }
     let texts = Vec.new<str>()
+    let text_bytes: u64 = 0
     match content {
         .Arr(items) => {
+            if items.len() > 1000 {
+                c.outcome_unknown = true
+                return .Err("tools/call content exceeds 1000 items (outcome unknown)")
+            }
             for item in items {
+                if !(item is .Obj(_)) {
+                    c.outcome_unknown = true
+                    return .Err("tools/call content item must be an object (outcome unknown)")
+                }
                 let type_node = item.get("type")
-                let kind = if type_node is .Some(t) { t.as_str() ?? "" } else { "" }
+                let kind_value = if type_node is .Some(t) { t.as_str() } else { Option<str>.None }
+                if kind_value is .None {
+                    c.outcome_unknown = true
+                    return .Err("tools/call content item needs a string type (outcome unknown)")
+                }
+                let kind = kind_value ?? ""
                 if kind == "text" {
                     let text_node = item.get("text")
-                    if text_node is .Some(t) {
-                        texts.push(t.as_str() ?? "")
+                    let text_value = if text_node is .Some(t) { t.as_str() } else { Option<str>.None }
+                    if text_value is .None {
+                        c.outcome_unknown = true
+                        return .Err("text content item needs string text (outcome unknown)")
                     }
+                    text_bytes = text_bytes + (text_value ?? "").len()
+                    if text_bytes > c.config.max_result_text_bytes {
+                        c.outcome_unknown = true
+                        return .Err("tool result text exceeds ${c.config.max_result_text_bytes} bytes (outcome unknown)")
+                    }
+                    texts.push(text_value ?? "")
+                } else if kind == "image" || kind == "audio" {
+                    let data_node = item.get("data")
+                    let mime_node = item.get("mimeType")
+                    let data_ok = data_node is .Some(d) && d.as_str() is .Some(_)
+                    let mime_ok = mime_node is .Some(m) && m.as_str() is .Some(_)
+                    if !data_ok || !mime_ok {
+                        c.outcome_unknown = true
+                        return .Err("${kind} content item needs string data and mimeType (outcome unknown)")
+                    }
+                } else if kind == "resource_link" {
+                    let uri_node = item.get("uri")
+                    let name_node2 = item.get("name")
+                    let uri_ok = uri_node is .Some(u) && u.as_str() is .Some(_)
+                    let name_ok = name_node2 is .Some(n) && n.as_str() is .Some(_)
+                    if !uri_ok || !name_ok {
+                        c.outcome_unknown = true
+                        return .Err("resource_link content item needs string uri and name (outcome unknown)")
+                    }
+                } else if kind == "resource" {
+                    let resource_node = item.get("resource")
+                    if resource_node is .None || !((resource_node ?? Json.Null) is .Obj(_)) {
+                        c.outcome_unknown = true
+                        return .Err("resource content item needs a resource object (outcome unknown)")
+                    }
+                } else {
+                    c.outcome_unknown = true
+                    return .Err("unknown tools/call content type: ${escape_for_display(kind)} (outcome unknown)")
                 }
             }
         },
         _ => {},
     }
+    let joined = std.text.join(texts, "\n")
     let out = ToolResult {
-        text: std.text.join(texts, "\n"),
+        text: joined.clone(),
+        text_untrusted: UntrustedText {
+            text: joined,
+            source: "mcp-tool-result",
+            tool: name.clone(),
+            call_id: effective_nonce.clone(),
+            server_fingerprint: c.server.fingerprint.clone(),
+        },
         content_json: json_canonical(content),
         raw_json: json_canonical(result),
     }
     let error_node = result.get("isError")
     if error_node is .Some(e) {
-        out.is_error = e.as_bool() ?? false
+        let parsed = e.as_bool()
+        if parsed is .None {
+            c.outcome_unknown = true
+            return .Err("tools/call isError must be a boolean (outcome unknown)")
+        }
+        out.is_error = parsed ?? false
     }
     let structured_node = result.get("structuredContent")
+    if output_schema is .Some(out_schema) {
+        if structured_node is .None {
+            c.outcome_unknown = true
+            return .Err("tool ${name} declared outputSchema but returned no structuredContent (outcome unknown)")
+        }
+        let check = validate_mode(structured_node ?? Json.Null, out_schema, c.config.allow_permissive_schema)
+        if !check.ok {
+            c.outcome_unknown = true
+            return .Err("structuredContent for ${name} violates outputSchema: ${std.text.join(check.errors, "; ")} (outcome unknown)")
+        }
+    }
     if structured_node is .Some(s) {
         out.structured_json = json_canonical(s)
     }
+    c.record_audit("call_completed", name, approval_digest,
+        if out.is_error { "tool error" } else { "ok" }, now_ms)
     .Ok(out)
 }
 

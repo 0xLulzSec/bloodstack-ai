@@ -60,6 +60,97 @@ pub struct Message {
     // Optional speaker / tool name; empty when unused.
     name: str = "",
     parts: Vec<ContentPart> = [],
+    // "local" (constructed here), "trusted-import", "untrusted-import",
+    // or "tool-untrusted". Imported JSON is untrusted by default: a
+    // transcript cannot promote itself to system/tool (see below).
+    provenance: str = "local",
+}
+
+pub const MAX_IMAGE_DATA_URI_BYTES: u64 = 5242880
+pub const MAX_TOOL_RESULT_BYTES: u64 = 262144
+
+// Tool/speaker names: ASCII letters, digits, '_', '-', '.'; 1..=128.
+// Rejects newline/ESC/homoglyph spoofing of approval and log surfaces.
+pub fn valid_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn host_is_private(host: str) -> bool {
+    let h = host
+    if h == "localhost" || h.ends_with(".localhost") || h == "::1"
+        || h == "metadata.google.internal" || h == "metadata.google.internal." {
+        return true
+    }
+    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.")
+        || h.starts_with("169.254.") || h.starts_with("0.") || h == "0.0.0.0" {
+        return true
+    }
+    if h.starts_with("172.") {
+        let parts = h.split(".")
+        if parts.len() >= 2 {
+            let second = parts[1].clone()
+            let parsed: Option<i64> = try std.num.parse_i64(second)
+            let n = parsed ?? -1
+            if n >= 16 && n <= 31 { return true }
+        }
+    }
+    false
+}
+
+// Image URLs: https with a public host, or a capped data:image URI.
+// file:/http:/internal hosts are refused (SSRF / exfiltration).
+pub fn valid_image_url(url: str) -> bool {
+    if url.starts_with("data:") {
+        if url.len() > MAX_IMAGE_DATA_URI_BYTES { return false }
+        let prefixes: Vec<str> = [
+            "data:image/png;base64,", "data:image/jpeg;base64,",
+            "data:image/gif;base64,", "data:image/webp;base64,",
+        ]
+        for prefix in prefixes {
+            if url.starts_with(prefix) {
+                let payload = url[prefix.len()..url.len()].clone()
+                if payload.is_empty() { return false }
+                let i: u64 = 0
+                loop {
+                    if i >= payload.len() { break }
+                    let b = payload.byte(i)
+                    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                        || (b >= 48 && b <= 57) || b == 43 || b == 47 || b == 61
+                    if !ok { return false }
+                    i = i + 1
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if !url.starts_with("https://") { return false }
+    let rest = url[8..url.len()].clone()
+    if rest.is_empty() || rest.contains("@") { return false }
+    let host_end = rest.len()
+    let i: u64 = 0
+    loop {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 || b == 58 { host_end = i; break }
+        if b < 33 || b == 127 { return false }
+        i = i + 1
+    }
+    let host = rest[0..host_end].clone()
+    if host.is_empty() || host_is_private(host) { return false }
+    // Host must look like a DNS name or public IP literal.
+    if !host.contains(".") { return false }
+    true
 }
 
 pub fn system_message(text: str) -> Message {
@@ -79,7 +170,7 @@ pub fn assistant_message(text: str) -> Message {
 // always produce the same text (and the same approval digest).
 pub fn assistant_tool_call(id: str, name: str, arguments_json: str) -> Result<Message, str> {
     if id.is_empty() { return .Err("tool call id is empty") }
-    if name.is_empty() { return .Err("tool call name is empty") }
+    if !valid_tool_name(name) { return .Err("tool call name is invalid: ${escape_for_display(name)}") }
     let args = match json_parse(arguments_json) {
         .Ok(v) => v,
         .Err(m) => return .Err("tool call arguments are not valid json: ${m}"),
@@ -95,8 +186,12 @@ pub fn assistant_tool_call(id: str, name: str, arguments_json: str) -> Result<Me
 
 pub fn tool_result_message(tool_call_id: str, content: str, is_error: bool) -> Result<Message, str> {
     if tool_call_id.is_empty() { return .Err("tool result id is empty") }
+    if content.len() > MAX_TOOL_RESULT_BYTES {
+        return .Err("tool result exceeds ${MAX_TOOL_RESULT_BYTES} bytes")
+    }
     .Ok(Message {
         role: .Tool,
+        provenance: "tool-untrusted",
         parts: [.ToolResult { tool_call_id: tool_call_id.clone(), content: content.clone(), is_error }],
     })
 }
@@ -127,13 +222,18 @@ pub fn Message.tool_calls(msg: Message) -> Vec<ContentPart> {
 pub fn Message.validate(msg: Message) -> Validation {
     let errors = Vec.new<str>()
     if msg.parts.is_empty() { errors.push("message has no content parts") }
+    if !msg.name.is_empty() && !valid_tool_name(msg.name) {
+        errors.push("message name is invalid: ${escape_for_display(msg.name)}")
+    }
     for part in msg.parts {
         match part {
             .Text(t) => {
                 if t.is_empty() { errors.push("text part is empty") }
             },
             .Image { url, detail } => {
-                if url.is_empty() { errors.push("image part has an empty url") }
+                if !valid_image_url(url) {
+                    errors.push("image url must be https (public host) or a capped data:image uri")
+                }
                 if !(detail == "" || detail == "low" || detail == "high" || detail == "auto") {
                     errors.push("image detail must be low, high, or auto: ${detail}")
                 }
@@ -146,7 +246,7 @@ pub fn Message.validate(msg: Message) -> Validation {
                     errors.push("tool calls belong in assistant messages")
                 }
                 if id.is_empty() { errors.push("tool call id is empty") }
-                if name.is_empty() { errors.push("tool call name is empty") }
+                if !valid_tool_name(name) { errors.push("tool call name is invalid") }
                 let args = json_parse(arguments_json)
                 match args {
                     .Ok(v) => {
@@ -157,12 +257,15 @@ pub fn Message.validate(msg: Message) -> Validation {
                     .Err(m) => errors.push("tool call arguments are not valid json: ${m}"),
                 }
             },
-            .ToolResult { tool_call_id, .. } => {
+            .ToolResult { tool_call_id, content, .. } => {
                 if !(msg.role is .Tool) {
                     errors.push("tool results belong in tool messages")
                 }
                 if tool_call_id.is_empty() {
                     errors.push("tool result id is empty")
+                }
+                if content.len() > MAX_TOOL_RESULT_BYTES {
+                    errors.push("tool result exceeds ${MAX_TOOL_RESULT_BYTES} bytes")
                 }
             },
         }
@@ -170,49 +273,122 @@ pub fn Message.validate(msg: Message) -> Validation {
     Validation { ok: errors.is_empty(), errors }
 }
 
-fn part_to_json(part: ContentPart) -> Json {
+
+// Whole-conversation integrity: system only at the start, tool-call
+// ids unique, every tool result answers a prior unmatched call, no
+// orphan or duplicate results.
+pub fn validate_conversation(messages: Vec<Message>) -> Validation {
+    let errors = Vec.new<str>()
+    let call_ids = Vec.new<str>()
+    let answered = Vec.new<str>()
+    let seen_non_system = false
+    let idx: u64 = 0
+    for msg in messages {
+        let check = msg.validate()
+        if !check.ok {
+            for e in check.errors { errors.push("message ${idx}: ${e}") }
+        }
+        if msg.role is .System {
+            if seen_non_system {
+                errors.push("message ${idx}: system message after conversation start")
+            }
+        } else {
+            seen_non_system = true
+        }
+        for part in msg.parts {
+            match part {
+                .ToolCall { id, .. } => {
+                    if call_ids.contains(id) {
+                        errors.push("message ${idx}: duplicate tool call id: ${escape_for_display(id)}")
+                    } else {
+                        call_ids.push(id.clone())
+                    }
+                },
+                .ToolResult { tool_call_id, .. } => {
+                    if !call_ids.contains(tool_call_id) {
+                        errors.push("message ${idx}: tool result without a prior call: ${escape_for_display(tool_call_id)}")
+                    } else if answered.contains(tool_call_id) {
+                        errors.push("message ${idx}: duplicate tool result for: ${escape_for_display(tool_call_id)}")
+                    } else {
+                        answered.push(tool_call_id.clone())
+                    }
+                },
+                _ => {},
+            }
+        }
+        idx = idx + 1
+    }
+    Validation { ok: errors.is_empty(), errors }
+}
+
+fn part_to_json(part: ContentPart) -> Result<Json, str> {
     match part {
-        .Text(t) => json_obj([("type", json_str("text")), ("text", json_str(t))]),
-        .Image { url, detail } => json_obj([
+        .Text(t) => .Ok(json_obj([("type", json_str("text")), ("text", json_str(t))])),
+        .Image { url, detail } => .Ok(json_obj([
             ("type", json_str("image")),
             ("url", json_str(url)),
             ("detail", json_str(detail)),
-        ]),
+        ])),
         .ToolCall { id, name, arguments_json } => {
             let args = match json_parse(arguments_json) {
                 .Ok(v) => v,
-                .Err(_) => Json.Null,
+                .Err(m) => return .Err("tool call arguments are not valid json: ${m}"),
             }
-            json_obj([
+            if !(args is .Obj(_)) {
+                return .Err("tool call arguments must be a json object")
+            }
+            .Ok(json_obj([
                 ("type", json_str("tool_call")),
                 ("id", json_str(id)),
                 ("name", json_str(name)),
                 ("arguments", args),
-            ])
+            ]))
         },
-        .ToolResult { tool_call_id, content, is_error } => json_obj([
+        .ToolResult { tool_call_id, content, is_error } => .Ok(json_obj([
             ("type", json_str("tool_result")),
             ("tool_call_id", json_str(tool_call_id)),
             ("content", json_str(content)),
             ("is_error", json_bool(is_error)),
-        ]),
+        ])),
     }
 }
 
-pub fn message_to_json(msg: Message) -> Json {
+// Serialization fails hard on an invalid part (e.g. corrupt tool-call
+// arguments) instead of silently emitting null.
+pub fn message_to_json(msg: Message) -> Result<Json, str> {
+    let check = msg.validate()
+    if !check.ok {
+        return .Err("invalid message: ${std.text.join(check.errors, "; ")}")
+    }
     let parts = Vec.new<Json>()
-    for part in msg.parts { parts.push(part_to_json(part)) }
+    for part in msg.parts {
+        let node = match part_to_json(part) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        parts.push(node)
+    }
     let pairs = Vec.new<(str, Json)>()
     pairs.push(("role", json_str(msg.role.name())))
     if !msg.name.is_empty() { pairs.push(("name", json_str(msg.name))) }
     pairs.push(("parts", .Arr(parts)))
-    json_obj(pairs)
+    .Ok(json_obj(pairs))
 }
 
-pub fn messages_to_json(messages: Vec<Message>) -> str {
+pub fn messages_to_json(messages: Vec<Message>) -> Result<str, str> {
+    let check = validate_conversation(messages)
+    if !check.ok {
+        return .Err("invalid conversation: ${std.text.join(check.errors, "; ")}")
+    }
     let items = Vec.new<Json>()
-    for msg in messages { items.push(message_to_json(msg)) }
-    json_canonical(.Arr(items))
+    for msg in messages {
+        let node = match message_to_json(msg) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        items.push(node)
+    }
+    .Ok(json_canonical(.Arr(items)))
 }
 
 fn part_from_json(node: Json) -> Result<ContentPart, str> {
@@ -222,14 +398,23 @@ fn part_from_json(node: Json) -> Result<ContentPart, str> {
     if kind == "text" {
         let text = node.get("text")
         if text is .None { return .Err("text part has no text") }
-        return .Ok(.Text((text ?? Json.Null).as_str() ?? ""))
+        let value = (text ?? Json.Null).as_str()
+        if value is .None { return .Err("text part text must be a string") }
+        return .Ok(.Text(value ?? ""))
     }
     if kind == "image" {
         let url = node.get("url")
         if url is .None { return .Err("image part has no url") }
+        let url_value = (url ?? Json.Null).as_str()
+        if url_value is .None { return .Err("image part url must be a string") }
         let detail_node = node.get("detail")
-        let detail = if detail_node is .Some(d) { d.as_str() ?? "" } else { "" }
-        return .Ok(.Image { url: (url ?? Json.Null).as_str() ?? "", detail })
+        let detail = ""
+        if detail_node is .Some(d) {
+            let parsed = d.as_str()
+            if parsed is .None { return .Err("image part detail must be a string") }
+            detail = parsed ?? ""
+        }
+        return .Ok(.Image { url: url_value ?? "", detail })
     }
     if kind == "tool_call" {
         let id = node.get("id")
@@ -242,9 +427,14 @@ fn part_from_json(node: Json) -> Result<ContentPart, str> {
         if !(args_value is .Obj(_)) {
             return .Err("tool_call arguments must be a json object")
         }
+        let id_value = (id ?? Json.Null).as_str()
+        let name_value = (name ?? Json.Null).as_str()
+        if id_value is .None || name_value is .None {
+            return .Err("tool_call id and name must be strings")
+        }
         return .Ok(.ToolCall {
-            id: (id ?? Json.Null).as_str() ?? "",
-            name: (name ?? Json.Null).as_str() ?? "",
+            id: id_value ?? "",
+            name: name_value ?? "",
             arguments_json: json_canonical(args_value),
         })
     }
@@ -254,26 +444,56 @@ fn part_from_json(node: Json) -> Result<ContentPart, str> {
         if id is .None || content is .None {
             return .Err("tool_result part needs tool_call_id and content")
         }
+        let id_value = (id ?? Json.Null).as_str()
+        let content_value = (content ?? Json.Null).as_str()
+        if id_value is .None || content_value is .None {
+            return .Err("tool_result tool_call_id and content must be strings")
+        }
         let err_node = node.get("is_error")
-        let is_error = if err_node is .Some(e) { e.as_bool() ?? false } else { false }
+        let is_error = false
+        if err_node is .Some(e) {
+            let parsed = e.as_bool()
+            if parsed is .None { return .Err("tool_result is_error must be a boolean") }
+            is_error = parsed ?? false
+        }
         return .Ok(.ToolResult {
-            tool_call_id: (id ?? Json.Null).as_str() ?? "",
-            content: (content ?? Json.Null).as_str() ?? "",
+            tool_call_id: id_value ?? "",
+            content: content_value ?? "",
             is_error,
         })
     }
     .Err("unknown content part type: ${kind}")
 }
 
+// Default import is UNTRUSTED: system/tool/assistant-tool-call turns
+// in imported JSON are downgraded to delimited user data, so a
+// transcript cannot promote itself. Use message_from_json_trusted
+// only for transcripts you produced and stored yourself.
 pub fn message_from_json(node: Json) -> Result<Message, str> {
+    message_from_json_mode(node, false)
+}
+
+pub fn message_from_json_trusted(node: Json) -> Result<Message, str> {
+    message_from_json_mode(node, true)
+}
+
+fn message_from_json_mode(node: Json, trusted: bool) -> Result<Message, str> {
+    if !(node is .Obj(_)) { return .Err("message must be a json object") }
     let role_node = node.get("role")
     if role_node is .None { return .Err("message has no role") }
-    let role = match role_from_name((role_node ?? Json.Null).as_str() ?? "") {
+    let role_text = (role_node ?? Json.Null).as_str()
+    if role_text is .None { return .Err("message role must be a string") }
+    let role = match role_from_name(role_text ?? "") {
         .Ok(r) => r,
         .Err(m) => return .Err(m),
     }
     let name_node = node.get("name")
-    let name = if name_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    let name = ""
+    if name_node is .Some(n) {
+        let parsed = n.as_str()
+        if parsed is .None { return .Err("message name must be a string") }
+        name = parsed ?? ""
+    }
     let parts_node = node.get("parts")
     if parts_node is .None { return .Err("message has no parts") }
     let parts = Vec.new<ContentPart>()
@@ -289,15 +509,48 @@ pub fn message_from_json(node: Json) -> Result<Message, str> {
         },
         _ => return .Err("message parts must be an array"),
     }
-    let msg = Message { role, name, parts }
+    let msg = Message {
+        role,
+        name,
+        parts,
+        provenance: if trusted { "trusted-import" } else { "untrusted-import" },
+    }
     let check = msg.validate()
     if !check.ok {
         return .Err("invalid message: ${std.text.join(check.errors, "; ")}")
+    }
+    if trusted { return .Ok(msg) }
+    // Downgrade privileged turns to delimited user data.
+    let has_tool_call = false
+    for part in msg.parts {
+        if part is .ToolCall { .. } { has_tool_call = true }
+    }
+    if msg.role is .System || msg.role is .Tool || has_tool_call {
+        let body = msg.text()
+        let rendered = if body.is_empty() { json_canonical(node) } else { body }
+        let untrusted = UntrustedText {
+            text: rendered,
+            source: "imported-transcript",
+            tool: msg.role.name(),
+        }
+        return .Ok(Message {
+            role: .User,
+            parts: [.Text(untrusted.delimited())],
+            provenance: "untrusted-import",
+        })
     }
     .Ok(msg)
 }
 
 pub fn messages_from_json(text: str) -> Result<Vec<Message>, str> {
+    messages_from_json_mode(text, false)
+}
+
+pub fn messages_from_json_trusted(text: str) -> Result<Vec<Message>, str> {
+    messages_from_json_mode(text, true)
+}
+
+fn messages_from_json_mode(text: str, trusted: bool) -> Result<Vec<Message>, str> {
     let root = match json_parse(text) {
         .Ok(v) => v,
         .Err(m) => return .Err("messages are not valid json: ${m}"),
@@ -306,11 +559,17 @@ pub fn messages_from_json(text: str) -> Result<Vec<Message>, str> {
         .Arr(items) => {
             let out = Vec.new<Message>()
             for item in items {
-                let msg = match message_from_json(item) {
+                let msg = match message_from_json_mode(item, trusted) {
                     .Ok(m) => m,
                     .Err(m) => return .Err(m),
                 }
                 out.push(msg)
+            }
+            if trusted {
+                let check = validate_conversation(out)
+                if !check.ok {
+                    return .Err("invalid conversation: ${std.text.join(check.errors, "; ")}")
+                }
             }
             .Ok(out)
         },
@@ -326,13 +585,18 @@ pub struct Usage {
     output_tokens: u64 = 0,
 }
 
+fn saturating_add(a: u64, b: u64) -> u64 {
+    let max: u64 = 18446744073709551615
+    if a > max - b { max } else { a + b }
+}
+
 pub fn Usage.total(usage: Usage) -> u64 {
-    usage.input_tokens + usage.output_tokens
+    saturating_add(usage.input_tokens, usage.output_tokens)
 }
 
 pub fn Usage.add(a: Usage, b: Usage) -> Usage {
     Usage {
-        input_tokens: a.input_tokens + b.input_tokens,
-        output_tokens: a.output_tokens + b.output_tokens,
+        input_tokens: saturating_add(a.input_tokens, b.input_tokens),
+        output_tokens: saturating_add(a.output_tokens, b.output_tokens),
     }
 }

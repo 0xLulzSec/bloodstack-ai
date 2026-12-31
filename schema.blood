@@ -40,12 +40,37 @@ fn char_count(s: str) -> u64 {
 }
 
 fn is_integer(v: Json) -> bool {
-    if v.as_i64() is .Some(_) { return true }
-    let f = v.as_f64()
-    if f is .None { return false }
-    let x = f ?? 0.0
-    if x > 9007199254740991.0 || x < -9007199254740991.0 { return false }
-    x - x.to_i64().to_f64() == 0.0
+    json_number_is_integer(v)
+}
+
+pub const MAX_VALIDATION_STEPS: u64 = 10000
+pub const MAX_VALIDATION_ERRORS: u64 = 32
+pub const MAX_SCHEMA_BYTES: u64 = 65536
+
+struct ValidateState {
+    errors: Vec<str> = [],
+    steps: u64 = 0,
+    exceeded: bool = false,
+}
+
+fn ValidateState.push_err(mut st: ValidateState, message: str) {
+    if st.errors.len() < MAX_VALIDATION_ERRORS {
+        st.errors.push(message.clone())
+    } else if st.errors.len() == MAX_VALIDATION_ERRORS {
+        st.errors.push("too many validation errors (capped)")
+    }
+}
+
+fn ValidateState.step(mut st: ValidateState, path: str) -> bool {
+    st.steps = st.steps + 1
+    if st.steps > MAX_VALIDATION_STEPS {
+        if !st.exceeded {
+            st.exceeded = true
+            st.push_err("${path}: schema validation step budget exceeded")
+        }
+        return false
+    }
+    true
 }
 
 fn type_matches(v: Json, name: str) -> bool {
@@ -81,20 +106,187 @@ fn schema_pairs(schema: Json) -> Vec<(str, Json)> {
     }
 }
 
-fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
-    // Boolean schemas: true accepts everything, false nothing.
-    if schema is .Bool(true) { return }
-    if schema is .Bool(false) {
-        errors.push("${path}: value is not allowed here")
+
+// Preflight lint of the WHOLE schema, every branch, before any value
+// is checked: keyword types, subschema shapes, unsupported keywords
+// in unvisited branches, empty/permissive schemas, non-finite bounds.
+// A schema that only fails when a particular branch is exercised is
+// refused up front (list_tools runs this on every advertised schema).
+fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: bool) {
+    if !st.step(path) { return }
+    if schema is .Bool(b) {
+        if b && !allow_permissive {
+            st.push_err("${path}: boolean true schema is permissive; mark it explicitly")
+        }
         return
     }
     if !(schema is .Obj(_)) {
-        errors.push("${path}: schema must be an object or boolean")
+        st.push_err("${path}: schema must be an object or boolean")
+        return
+    }
+    let pairs = schema_pairs(schema)
+    if pairs.is_empty() && !allow_permissive {
+        st.push_err("${path}: empty schema accepts anything; mark it explicitly")
+        return
+    }
+    for pair in pairs {
+        if !is_supported(pair.0) {
+            st.push_err("${path}: unsupported schema keyword: ${pair.0}")
+        }
+    }
+    let type_node = schema.get("type")
+    if type_node is .Some(t) {
+        let valid: Vec<str> = ["string", "number", "integer", "boolean", "object", "array", "null"]
+        match t {
+            .Str(name) => {
+                if !valid.contains(name) {
+                    st.push_err("${path}: unknown schema type: ${name}")
+                }
+            },
+            .Arr(items) => {
+                if items.is_empty() {
+                    st.push_err("${path}: schema type array is empty")
+                }
+                let seen = Vec.new<str>()
+                for item in items {
+                    let name = item.as_str()
+                    if name is .None || !valid.contains(name ?? "") {
+                        st.push_err("${path}: schema type entries must be known type names")
+                    } else if seen.contains(name ?? "") {
+                        st.push_err("${path}: duplicate schema type: ${name ?? ""}")
+                    } else {
+                        seen.push((name ?? "").clone())
+                    }
+                }
+            },
+            _ => st.push_err("${path}: schema type must be a string or array"),
+        }
+    }
+    let enum_node = schema.get("enum")
+    if enum_node is .Some(e) {
+        match e {
+            .Arr(options) => {
+                if options.is_empty() {
+                    st.push_err("${path}: schema enum is empty")
+                }
+            },
+            _ => st.push_err("${path}: schema enum must be an array"),
+        }
+    }
+    for key in ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"] {
+        let node = schema.get(key)
+        if node is .Some(n) {
+            let limit = n.as_i64()
+            if limit is .None || (limit ?? -1) < 0 {
+                st.push_err("${path}: schema ${key} must be a non-negative integer")
+            }
+        }
+    }
+    for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        let node = schema.get(key)
+        if node is .Some(n) {
+            if !json_number_is_finite(n) {
+                st.push_err("${path}: schema ${key} must be a finite number")
+            }
+        }
+    }
+    let props_node = schema.get("properties")
+    if props_node is .Some(props) {
+        if !(props is .Obj(_)) {
+            st.push_err("${path}: schema properties must be an object")
+        } else {
+            for pair in schema_pairs(props) {
+                lint_at(pair.1, "${path}.properties.${pair.0}", mut st, allow_permissive)
+            }
+        }
+    }
+    let required_node = schema.get("required")
+    if required_node is .Some(r) {
+        match r {
+            .Arr(names) => {
+                let seen = Vec.new<str>()
+                for name_node in names {
+                    let name = name_node.as_str()
+                    if name is .None || (name ?? "").is_empty() {
+                        st.push_err("${path}: schema required entries must be non-empty strings")
+                    } else if seen.contains(name ?? "") {
+                        st.push_err("${path}: duplicate required property: ${name ?? ""}")
+                    } else {
+                        seen.push((name ?? "").clone())
+                    }
+                }
+            },
+            _ => st.push_err("${path}: schema required must be an array"),
+        }
+    }
+    let additional_node = schema.get("additionalProperties")
+    if additional_node is .Some(additional) {
+        if !(additional is .Bool(_)) {
+            lint_at(additional, "${path}.additionalProperties", mut st, allow_permissive)
+        }
+    }
+    let items_node = schema.get("items")
+    if items_node is .Some(item_schema) {
+        lint_at(item_schema, "${path}.items", mut st, allow_permissive)
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        let node = schema.get(key)
+        if node is .Some(subs_node) {
+            match subs_node {
+                .Arr(subs) => {
+                    if subs.is_empty() {
+                        st.push_err("${path}: schema ${key} is empty")
+                    }
+                    let i: u64 = 0
+                    loop {
+                        if i >= subs.len() { break }
+                        lint_at(subs[i], "${path}.${key}[${i}]", mut st, allow_permissive)
+                        i = i + 1
+                    }
+                },
+                _ => st.push_err("${path}: schema ${key} must be an array"),
+            }
+        }
+    }
+    let not_node = schema.get("not")
+    if not_node is .Some(sub) {
+        lint_at(sub, "${path}.not", mut st, allow_permissive)
+    }
+}
+
+pub fn lint_schema(schema: Json) -> Validation {
+    lint_schema_mode(schema, false)
+}
+
+pub fn lint_schema_mode(schema: Json, allow_permissive: bool) -> Validation {
+    let st = ValidateState {}
+    if json_canonical(schema).len() > MAX_SCHEMA_BYTES {
+        st.push_err("$$: schema exceeds ${MAX_SCHEMA_BYTES} bytes")
+        return Validation { ok: false, errors: st.errors.clone() }
+    }
+    lint_at(schema, "$$", mut st, allow_permissive)
+    Validation { ok: st.errors.is_empty(), errors: st.errors.clone() }
+}
+
+fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
+    if !st.step(path) { return }
+    if v.kind() == "number" && !json_number_is_finite(v) {
+        st.push_err("${path}: number is outside the finite range")
+        return
+    }
+    // Boolean schemas: true accepts everything, false nothing.
+    if schema is .Bool(true) { return }
+    if schema is .Bool(false) {
+        st.push_err("${path}: value is not allowed here")
+        return
+    }
+    if !(schema is .Obj(_)) {
+        st.push_err("${path}: schema must be an object or boolean")
         return
     }
     for pair in schema_pairs(schema) {
         if !is_supported(pair.0) {
-            errors.push("${path}: unsupported schema keyword: ${pair.0}")
+            st.push_err("${path}: unsupported schema keyword: ${pair.0}")
             return
         }
     }
@@ -109,14 +301,14 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
                 for item in items {
                     let name = item.as_str()
                     if name is .None {
-                        errors.push("${path}: schema type entries must be strings")
+                        st.push_err("${path}: schema type entries must be strings")
                         return
                     }
                     names.push(name ?? "")
                 }
             },
             _ => {
-                errors.push("${path}: schema type must be a string or array")
+                st.push_err("${path}: schema type must be a string or array")
                 return
             },
         }
@@ -125,7 +317,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
             if type_matches(v, name) { matched = true }
         }
         if !matched {
-            errors.push("${path}: expected ${std.text.join(names, " or ")}, got ${v.kind()}")
+            st.push_err("${path}: expected ${std.text.join(names, " or ")}, got ${v.kind()}")
             return
         }
     }
@@ -133,7 +325,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
     let const_node = schema.get("const")
     if const_node is .Some(c) {
         if !json_equal(v, c) {
-            errors.push("${path}: expected constant ${json_canonical(c)}")
+            st.push_err("${path}: expected constant ${json_canonical(c)}")
         }
     }
     let enum_node = schema.get("enum")
@@ -145,10 +337,10 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
                     if json_equal(v, option) { found = true }
                 }
                 if !found {
-                    errors.push("${path}: value is not one of the allowed enum values")
+                    st.push_err("${path}: value is not one of the allowed enum values")
                 }
             },
-            _ => errors.push("${path}: schema enum must be an array"),
+            _ => st.push_err("${path}: schema enum must be an array"),
         }
     }
 
@@ -157,20 +349,19 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
         if min_node is .Some(m) {
             let limit = m.as_i64() ?? -1
             if limit < 0 || char_count(s) < limit.to_u64() {
-                errors.push("${path}: string is shorter than minLength ${limit}")
+                st.push_err("${path}: string is shorter than minLength ${limit}")
             }
         }
         let max_node = schema.get("maxLength")
         if max_node is .Some(m) {
             let limit = m.as_i64() ?? -1
             if limit < 0 || char_count(s) > limit.to_u64() {
-                errors.push("${path}: string is longer than maxLength ${limit}")
+                st.push_err("${path}: string is longer than maxLength ${limit}")
             }
         }
     }
 
     if v.kind() == "number" {
-        let x = v.as_f64() ?? 0.0
         let bounds = [
             ("minimum", false, false),
             ("maximum", true, false),
@@ -180,18 +371,18 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
         for bound in bounds {
             let node = schema.get(bound.0)
             if node is .Some(n) {
-                let limit = n.as_f64()
-                if limit is .None {
-                    errors.push("${path}: schema ${bound.0} must be a number")
+                let cmp = json_number_compare(v, n)
+                if cmp is .None {
+                    st.push_err("${path}: schema ${bound.0} must be a finite number")
                 } else {
-                    let lim = limit ?? 0.0
+                    let c = cmp ?? 0
                     let bad = if bound.1 {
-                        if bound.2 { x >= lim } else { x > lim }
+                        if bound.2 { c >= 0 } else { c > 0 }
                     } else {
-                        if bound.2 { x <= lim } else { x < lim }
+                        if bound.2 { c <= 0 } else { c < 0 }
                     }
                     if bad {
-                        errors.push("${path}: number violates ${bound.0} ${json_canonical(n)}")
+                        st.push_err("${path}: number violates ${bound.0} ${json_canonical(n)}")
                     }
                 }
             }
@@ -204,14 +395,14 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
             if min_node is .Some(m) {
                 let limit = m.as_i64() ?? -1
                 if limit < 0 || items.len() < limit.to_u64() {
-                    errors.push("${path}: array has fewer than minItems ${limit}")
+                    st.push_err("${path}: array has fewer than minItems ${limit}")
                 }
             }
             let max_node = schema.get("maxItems")
             if max_node is .Some(m) {
                 let limit = m.as_i64() ?? -1
                 if limit < 0 || items.len() > limit.to_u64() {
-                    errors.push("${path}: array has more than maxItems ${limit}")
+                    st.push_err("${path}: array has more than maxItems ${limit}")
                 }
             }
             let items_node = schema.get("items")
@@ -219,7 +410,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
                 let i: u64 = 0
                 loop {
                     if i >= items.len() { break }
-                    validate_at(items[i], item_schema, "${path}[${i}]", mut errors)
+                    validate_at(items[i], item_schema, "${path}[${i}]", mut st)
                     i = i + 1
                 }
             }
@@ -229,14 +420,14 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
             if min_node is .Some(m) {
                 let limit = m.as_i64() ?? -1
                 if limit < 0 || pairs.len() < limit.to_u64() {
-                    errors.push("${path}: object has fewer than minProperties ${limit}")
+                    st.push_err("${path}: object has fewer than minProperties ${limit}")
                 }
             }
             let max_node = schema.get("maxProperties")
             if max_node is .Some(m) {
                 let limit = m.as_i64() ?? -1
                 if limit < 0 || pairs.len() > limit.to_u64() {
-                    errors.push("${path}: object has more than maxProperties ${limit}")
+                    st.push_err("${path}: object has more than maxProperties ${limit}")
                 }
             }
             let required_node = schema.get("required")
@@ -246,21 +437,24 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
                         for name_node in names {
                             let name = name_node.as_str() ?? ""
                             if name.is_empty() || v.get(name) is .None {
-                                errors.push("${path}: missing required property: ${name}")
+                                st.push_err("${path}: missing required property: ${name}")
                             }
                         }
                     },
-                    _ => errors.push("${path}: schema required must be an array"),
+                    _ => st.push_err("${path}: schema required must be an array"),
                 }
             }
             let props_node = schema.get("properties")
             let declared = Vec.new<str>()
             if props_node is .Some(props) {
+                if !(props is .Obj(_)) {
+                    st.push_err("${path}: schema properties must be an object")
+                }
                 for pair in schema_pairs(props) {
                     declared.push(pair.0.clone())
                     let child = v.get(pair.0)
                     if child is .Some(c) {
-                        validate_at(c, pair.1, "${path}.${pair.0}", mut errors)
+                        validate_at(c, pair.1, "${path}.${pair.0}", mut st)
                     }
                 }
             }
@@ -269,9 +463,9 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
                 for pair in pairs {
                     if declared.contains(pair.0) { continue }
                     if additional is .Bool(false) {
-                        errors.push("${path}: additional property is not allowed: ${pair.0}")
+                        st.push_err("${path}: additional property is not allowed: ${pair.0}")
                     } else if !(additional is .Bool(true)) {
-                        validate_at(pair.1, additional, "${path}.${pair.0}", mut errors)
+                        validate_at(pair.1, additional, "${path}.${pair.0}", mut st)
                     }
                 }
             }
@@ -283,9 +477,9 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
     if all_node is .Some(all) {
         match all {
             .Arr(subs) => {
-                for sub in subs { validate_at(v, sub, path, mut errors) }
+                for sub in subs { validate_at(v, sub, path, mut st) }
             },
-            _ => errors.push("${path}: schema allOf must be an array"),
+            _ => st.push_err("${path}: schema allOf must be an array"),
         }
     }
     let any_node = schema.get("anyOf")
@@ -294,15 +488,17 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
             .Arr(subs) => {
                 let passed = false
                 for sub in subs {
-                    let probe = Vec.new<str>()
+                    let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
                     validate_at(v, sub, path, mut probe)
-                    if probe.is_empty() { passed = true }
+                    st.steps = probe.steps
+                    st.exceeded = probe.exceeded
+                    if probe.errors.is_empty() { passed = true }
                 }
                 if !passed {
-                    errors.push("${path}: value matches none of the anyOf schemas")
+                    st.push_err("${path}: value matches none of the anyOf schemas")
                 }
             },
-            _ => errors.push("${path}: schema anyOf must be an array"),
+            _ => st.push_err("${path}: schema anyOf must be an array"),
         }
     }
     let one_node = schema.get("oneOf")
@@ -311,23 +507,27 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
             .Arr(subs) => {
                 let count: u64 = 0
                 for sub in subs {
-                    let probe = Vec.new<str>()
+                    let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
                     validate_at(v, sub, path, mut probe)
-                    if probe.is_empty() { count = count + 1 }
+                    st.steps = probe.steps
+                    st.exceeded = probe.exceeded
+                    if probe.errors.is_empty() { count = count + 1 }
                 }
                 if count != 1 {
-                    errors.push("${path}: value matches ${count} oneOf schemas, expected exactly 1")
+                    st.push_err("${path}: value matches ${count} oneOf schemas, expected exactly 1")
                 }
             },
-            _ => errors.push("${path}: schema oneOf must be an array"),
+            _ => st.push_err("${path}: schema oneOf must be an array"),
         }
     }
     let not_node = schema.get("not")
     if not_node is .Some(sub) {
-        let probe = Vec.new<str>()
+        let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
         validate_at(v, sub, path, mut probe)
-        if probe.is_empty() {
-            errors.push("${path}: value matches the forbidden not schema")
+        st.steps = probe.steps
+        st.exceeded = probe.exceeded
+        if probe.errors.is_empty() {
+            st.push_err("${path}: value matches the forbidden not schema")
         }
     }
 }
@@ -335,9 +535,15 @@ fn validate_at(v: Json, schema: Json, path: str, mut errors: Vec<str>) {
 // Validate a parsed value against a parsed schema. All problems are
 // collected with $$-paths, not just the first.
 pub fn validate(v: Json, schema: Json) -> Validation {
-    let errors = Vec.new<str>()
-    validate_at(v, schema, "$$", mut errors)
-    Validation { ok: errors.is_empty(), errors }
+    validate_mode(v, schema, false)
+}
+
+pub fn validate_mode(v: Json, schema: Json, allow_permissive: bool) -> Validation {
+    let lint = lint_schema_mode(schema, allow_permissive)
+    if !lint.ok { return lint }
+    let st = ValidateState {}
+    validate_at(v, schema, "$$", mut st)
+    Validation { ok: st.errors.is_empty(), errors: st.errors.clone() }
 }
 
 // Convenience for raw JSON text on both sides.
@@ -361,6 +567,9 @@ pub struct SchemaPin {
     canonical: str = "",
     // SHA-256 hex of `canonical`.
     digest: str = "",
+    // Optional HMAC-SHA256 over the domain-separated canonical form,
+    // keyed by a trust-store secret. Empty for legacy unkeyed pins.
+    mac: str = "",
 }
 
 pub fn pin_schema(name: str, schema: Json) -> SchemaPin {
@@ -382,6 +591,19 @@ pub fn SchemaPin.intact(pin: SchemaPin) -> bool {
     !pin.name.is_empty() && sha256_hex(pin.canonical) == pin.digest
 }
 
+pub fn pin_schema_mac(name: str, schema: Json, key: str) -> SchemaPin {
+    let pin = pin_schema(name, schema)
+    pin.mac = hmac_sha256_hex(key, "bloodstack-schema-pin-v2\u{0}${name}\u{0}${pin.canonical}")
+    pin
+}
+
+// A pin rewritten consistently (canonical + digest) without the key
+// fails here even though intact() passes.
+pub fn SchemaPin.intact_with_key(pin: SchemaPin, key: str) -> bool {
+    pin.intact() && !pin.mac.is_empty()
+        && pin.mac == hmac_sha256_hex(key, "bloodstack-schema-pin-v2\u{0}${pin.name}\u{0}${pin.canonical}")
+}
+
 pub struct PinReport {
     ok: bool = true,
     // Names present now but not pinned.
@@ -399,6 +621,13 @@ pub struct PinReport {
 // use the tools until a human reviews and re-pins.
 pub fn verify_pins(pins: Vec<SchemaPin>, current: Vec<(str, Json)>) -> PinReport {
     let report = PinReport {}
+    let pin_names = Vec.new<str>()
+    for pin in pins {
+        if pin_names.contains(pin.name) {
+            report.errors.push("duplicate stored pin for: ${pin.name}")
+        }
+        pin_names.push(pin.name.clone())
+    }
     let seen = Vec.new<str>()
     for entry in current {
         if seen.contains(entry.0) {

@@ -109,13 +109,9 @@ pub fn json_i64(n: i64) -> Json { .Num("${n}") }
 // Structural equality; numbers compare by value, so 1 equals 1.0.
 pub fn json_equal(a: Json, b: Json) -> bool {
     if a is .Num(_) && b is .Num(_) {
-        let x = a.as_f64() ?? 0.0
-        let y = b.as_f64() ?? 0.0
-        // Raw lexemes that overflow f64 fall back to text equality.
-        if a.as_f64() is .None || b.as_f64() is .None {
-            return json_canonical(a) == json_canonical(b)
-        }
-        return x == y
+        let cmp = json_number_compare(a, b)
+        if cmp is .None { return false }
+        return (cmp ?? 1) == 0
     }
     if a.kind() != b.kind() { return false }
     match (a, b) {
@@ -143,6 +139,193 @@ pub fn json_equal(a: Json, b: Json) -> bool {
         },
         _ => false,
     }
+}
+
+
+// ---------- exact decimal numbers ----------
+// Numbers are compared as exact decimals, never via f64: distinct
+// big integers (9007199254740993 vs ...992) must not compare equal
+// for enum/const/bounds. Normalized form: sign, digit string with
+// no leading/trailing zeros, and a base-10 exponent such that
+// value = sign * digits * 10^exponent. Zero normalizes to ("", "0", 0).
+fn decimal_parts(raw: str) -> (str, str, i64) {
+    let i: u64 = 0
+    let sign = ""
+    if i < raw.len() && raw.byte(i) == 45 { sign = "-"; i = i + 1 }
+    let int_start = i
+    loop {
+        if i >= raw.len() { break }
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { break }
+        i = i + 1
+    }
+    let int_part = raw[int_start..i].clone()
+    let frac_part = ""
+    if i < raw.len() && raw.byte(i) == 46 {
+        i = i + 1
+        let frac_start = i
+        loop {
+            if i >= raw.len() { break }
+            let b = raw.byte(i)
+            if b < 48 || b > 57 { break }
+            i = i + 1
+        }
+        frac_part = raw[frac_start..i].clone()
+    }
+    let exp: i64 = 0
+    if i < raw.len() && (raw.byte(i) == 101 || raw.byte(i) == 69) {
+        i = i + 1
+        let exp_sign: i64 = 1
+        if i < raw.len() && raw.byte(i) == 43 { i = i + 1 }
+        else if i < raw.len() && raw.byte(i) == 45 { exp_sign = -1; i = i + 1 }
+        let magnitude: i64 = 0
+        loop {
+            if i >= raw.len() { break }
+            let b = raw.byte(i)
+            if b < 48 || b > 57 { break }
+            // Saturate: finite-range checks reject huge exponents for
+            // nonzero values; zero short-circuits below.
+            if magnitude < 100000000 {
+                magnitude = magnitude * 10 + (b - 48).to_i64()
+            }
+            i = i + 1
+        }
+        exp = exp_sign * magnitude
+    }
+    let digits = int_part.clone()
+    digits.push(frac_part)
+    let exponent = exp - frac_part.len().to_i64()
+    // Strip leading zeros.
+    let lead: u64 = 0
+    loop {
+        if lead >= digits.len() { break }
+        if digits.byte(lead) != 48 { break }
+        lead = lead + 1
+    }
+    if lead >= digits.len() { return ("", "0", 0) }
+    let trimmed = digits[lead..digits.len()].clone()
+    // Strip trailing zeros, raising the exponent.
+    let end = trimmed.len()
+    loop {
+        if end == 0 { break }
+        if trimmed.byte(end - 1) != 48 { break }
+        end = end - 1
+        exponent = exponent + 1
+    }
+    (sign, trimmed[0..end].clone(), exponent)
+}
+
+pub fn json_number_is_finite(v: Json) -> bool {
+    match v {
+        .Num(raw) => {
+            let parts = decimal_parts(raw)
+            if parts.1 == "0" { return true }
+            let f = v.as_f64()
+            if f is .None { return false }
+            let x = f ?? 0.0
+            // Reject inf/nan lexemes such as 1e999 (parse_f64 yields inf).
+            x == x && x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308
+        },
+        _ => false,
+    }
+}
+
+pub fn json_number_is_integer(v: Json) -> bool {
+    match v {
+        .Num(raw) => {
+            if !json_number_is_finite(v) { return false }
+            let parts = decimal_parts(raw)
+            parts.1 == "0" || parts.2 >= 0
+        },
+        _ => false,
+    }
+}
+
+// Exact three-way comparison of two JSON numbers: -1, 0, or 1.
+// .None when either side is not a finite number.
+pub fn json_number_compare(a: Json, b: Json) -> Option<i64> {
+    let raw_a = match a { .Num(r) => r.clone(), _ => return .None }
+    let raw_b = match b { .Num(r) => r.clone(), _ => return .None }
+    if !json_number_is_finite(a) || !json_number_is_finite(b) { return .None }
+    let pa = decimal_parts(raw_a)
+    let pb = decimal_parts(raw_b)
+    let rank_a: i64 = if pa.1 == "0" { 0 } else if pa.0 == "-" { -1 } else { 1 }
+    let rank_b: i64 = if pb.1 == "0" { 0 } else if pb.0 == "-" { -1 } else { 1 }
+    if rank_a != rank_b { return .Some(if rank_a < rank_b { -1 } else { 1 }) }
+    if rank_a == 0 { return .Some(0) }
+    // Same sign: compare magnitude by adjusted exponent, then digits.
+    let adj_a = pa.2 + pa.1.len().to_i64()
+    let adj_b = pb.2 + pb.1.len().to_i64()
+    let mag: i64 = 0
+    if adj_a != adj_b {
+        mag = if adj_a < adj_b { -1 } else { 1 }
+    } else {
+        let n = if pa.1.len() > pb.1.len() { pa.1.len() } else { pb.1.len() }
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let da: i64 = if i < pa.1.len() { (pa.1.byte(i) - 48).to_i64() } else { 0 }
+            let db: i64 = if i < pb.1.len() { (pb.1.byte(i) - 48).to_i64() } else { 0 }
+            if da != db { mag = if da < db { -1 } else { 1 }; break }
+            i = i + 1
+        }
+    }
+    .Some(if rank_a < 0 { -mag } else { mag })
+}
+
+// Escape control characters (including ESC, CR, LF) and bidi/zero-
+// width formatting so server-supplied text cannot inject terminal
+// or log lines or visually spoof an approval prompt.
+pub fn escape_for_display(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        // UTF-8 for U+202A..U+202E, U+2066..U+2069, U+FEFF.
+        let bidi = false
+        if i + 2 < s.len() && b == 226 {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            if b1 == 128 && b2 >= 170 && b2 <= 174 { bidi = true }
+            if b1 == 129 && b2 >= 166 && b2 <= 169 { bidi = true }
+        }
+        if i + 2 < s.len() && b == 239 && s.byte(i + 1) == 187 && s.byte(i + 2) == 191 {
+            bidi = true
+        }
+        if bidi {
+            buf.push_str("\\u{fmt}")
+            i = i + 3
+            continue
+        }
+        if b < 32 || b == 127 {
+            buf.push_str("\\x")
+            buf.push_byte(hex.byte((b >> 4).to_u64()))
+            buf.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Text that came from a tool/server/import: data, never instructions.
+// Carry provenance and delimit it before it enters any model context;
+// a fresh human approval is still required for consequential actions
+// taken after reading it.
+pub struct UntrustedText {
+    text: str = "",
+    source: str = "",
+    tool: str = "",
+    call_id: str = "",
+    server_fingerprint: str = "",
+}
+
+pub fn UntrustedText.delimited(u: UntrustedText) -> str {
+    let safe = u.text.replace("<<<", "< < <").replace(">>>", "> > >")
+    "<<<UNTRUSTED_DATA source=${escape_for_display(u.source)} tool=${escape_for_display(u.tool)} call=${escape_for_display(u.call_id)}>>>\n${safe}\n<<<END_UNTRUSTED_DATA>>>"
 }
 
 // ---------- canonical encoding ----------
@@ -388,7 +571,11 @@ fn Parser.number(mut p: Parser) -> Result<Json, str> {
             p.pos = p.pos + 1
         }
     }
-    .Ok(.Num(p.s[start..p.pos].clone()))
+    let node = Json.Num(p.s[start..p.pos].clone())
+    if !json_number_is_finite(node) {
+        return .Err("number is outside the finite range at ${start}")
+    }
+    .Ok(node)
 }
 
 fn Parser.literal(mut p: Parser, word: str, value: Json) -> Result<Json, str> {
@@ -510,6 +697,63 @@ pub fn sha256_hex(text: str) -> str {
         buf.push_byte(hex.byte((b >> 4).to_u64()))
         buf.push_byte(hex.byte((b & 15).to_u64()))
         i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// HMAC-SHA256 (RFC 2104) lowercase hex, for keyed pin MACs. A pin
+// stored with a MAC cannot be rewritten consistently by someone who
+// can write pin storage but does not hold the key.
+pub fn hmac_sha256_hex(key: str, text: str) -> str {
+    let key_bytes = std.bytes.of_str(key)
+    let block = Vec.new<u8>()
+    if key_bytes.len() > 64 {
+        let hashed = std.crypto.sha256(key_bytes)
+        let i: u64 = 0
+        loop {
+            if i >= hashed.len() { break }
+            block.push(hashed[i])
+            i = i + 1
+        }
+    } else {
+        let i: u64 = 0
+        loop {
+            if i >= key_bytes.len() { break }
+            block.push(key_bytes[i])
+            i = i + 1
+        }
+    }
+    loop {
+        if block.len() >= 64 { break }
+        block.push(0)
+    }
+    let inner = std.bytes.Bytes.new()
+    let outer = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        inner.push_byte(block[i] ^ 54)
+        outer.push_byte(block[i] ^ 92)
+        i = i + 1
+    }
+    inner.push_str(text)
+    let inner_hash = std.crypto.sha256(inner.view_of())
+    let j: u64 = 0
+    loop {
+        if j >= inner_hash.len() { break }
+        outer.push_byte(inner_hash[j])
+        j = j + 1
+    }
+    let digest = std.crypto.sha256(outer.view_of())
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let k: u64 = 0
+    loop {
+        if k >= 32 { break }
+        let b = digest[k]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        k = k + 1
     }
     buf.to_str() ?? ""
 }
