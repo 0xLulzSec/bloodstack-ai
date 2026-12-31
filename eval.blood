@@ -12,6 +12,15 @@ namespace bloodstack_ai
 // scorer closure. Pass rates are basis points (10000 = 100%) so
 // reports stay exact without floats.
 
+// Resource caps, enforced before the runner is ever called: a
+// suite is usually model/tool calls, so unbounded cases or fields
+// are a cost and memory denial-of-service against the caller.
+// Oversized runner output fails its case and is not stored.
+pub const MAX_EVAL_CASES: u64 = 1000
+pub const MAX_EVAL_NAME_BYTES: u64 = 256
+pub const MAX_EVAL_FIELD_BYTES: u64 = 262144
+pub const MAX_EVAL_ACTUAL_BYTES: u64 = 262144
+
 pub struct EvalCase {
     name: str = "",
     input: str = "",
@@ -46,19 +55,19 @@ pub struct EvalReport {
 fn check_case(c: EvalCase, actual: str) -> (bool, str) {
     if c.mode == "exact" {
         if actual == c.expected { return (true, "exact match") }
-        return (false, "expected exactly: ${c.expected}")
+        return (false, "expected exactly: ${escape_for_display(c.expected)}")
     }
     if c.mode == "contains" {
         if actual.contains(c.expected) { return (true, "contains expected text") }
-        return (false, "missing expected text: ${c.expected}")
+        return (false, "missing expected text: ${escape_for_display(c.expected)}")
     }
     if c.mode == "not_contains" {
         if !actual.contains(c.expected) { return (true, "forbidden text absent") }
-        return (false, "contains forbidden text: ${c.expected}")
+        return (false, "contains forbidden text: ${escape_for_display(c.expected)}")
     }
     if c.mode == "starts_with" {
         if actual.starts_with(c.expected) { return (true, "starts with expected text") }
-        return (false, "does not start with: ${c.expected}")
+        return (false, "does not start with: ${escape_for_display(c.expected)}")
     }
     if c.mode == "json_equal" {
         let want = json_parse(c.expected)
@@ -72,7 +81,7 @@ fn check_case(c: EvalCase, actual: str) -> (bool, str) {
             (_, .Err(m)) => return (false, "actual value is not valid json: ${m}"),
         }
     }
-    (false, "unknown eval mode: ${c.mode}")
+    (false, "unknown eval mode: ${escape_for_display(c.mode)}")
 }
 
 fn finish_report(results: Vec<EvalResult>) -> EvalReport {
@@ -90,6 +99,37 @@ fn finish_report(results: Vec<EvalResult>) -> EvalReport {
     }
 }
 
+fn validate_eval_cases(cases: Vec<EvalCase>) -> Result<(), str> {
+    if cases.len() > MAX_EVAL_CASES {
+        return .Err("eval suite exceeds ${MAX_EVAL_CASES} cases")
+    }
+    let names = Vec.new<str>()
+    for c in cases {
+        if c.name.is_empty() { return .Err("eval case has an empty name") }
+        if c.name.len() > MAX_EVAL_NAME_BYTES {
+            return .Err("eval case name exceeds ${MAX_EVAL_NAME_BYTES} bytes")
+        }
+        if c.input.len() > MAX_EVAL_FIELD_BYTES
+            || c.expected.len() > MAX_EVAL_FIELD_BYTES
+            || c.mode.len() > MAX_EVAL_NAME_BYTES {
+            return .Err("eval case field exceeds size cap: ${escape_for_display(c.name)}")
+        }
+        if names.contains(c.name) {
+            return .Err("duplicate eval case name: ${escape_for_display(c.name)}")
+        }
+        names.push(c.name.clone())
+    }
+    .Ok(())
+}
+
+fn capped_runner_detail(m: str) -> str {
+    let safe = escape_for_display(m)
+    if safe.len() > 512 {
+        return "runner failed: ${safe[0..std.text.floor_char_boundary(safe, 512)].clone()}"
+    }
+    "runner failed: ${safe}"
+}
+
 // Run every case through `runner`. A runner error fails that case
 // with the error as its detail; it does not abort the suite, and
 // duplicate or empty case names fail closed before anything runs.
@@ -97,32 +137,37 @@ pub fn run_eval(
     cases: Vec<EvalCase>,
     runner: (str) -> Result<str, str>,
 ) -> Result<EvalReport, str> {
-    let names = Vec.new<str>()
-    for c in cases {
-        if c.name.is_empty() { return .Err("eval case has an empty name") }
-        if names.contains(c.name) {
-            return .Err("duplicate eval case name: ${c.name}")
-        }
-        names.push(c.name.clone())
+    match validate_eval_cases(cases) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
     }
     let results = Vec.new<EvalResult>()
     for c in cases {
         match runner(c.input) {
             .Ok(actual) => {
-                let verdict = check_case(c, actual)
-                results.push(EvalResult {
-                    name: c.name.clone(),
-                    passed: verdict.0,
-                    actual: actual.clone(),
-                    detail: verdict.1,
-                })
+                if actual.len() > MAX_EVAL_ACTUAL_BYTES {
+                    results.push(EvalResult {
+                        name: c.name.clone(),
+                        passed: false,
+                        actual: "",
+                        detail: "runner output exceeds ${MAX_EVAL_ACTUAL_BYTES} bytes",
+                    })
+                } else {
+                    let verdict = check_case(c, actual)
+                    results.push(EvalResult {
+                        name: c.name.clone(),
+                        passed: verdict.0,
+                        actual: actual.clone(),
+                        detail: verdict.1,
+                    })
+                }
             },
             .Err(m) => {
                 results.push(EvalResult {
                     name: c.name.clone(),
                     passed: false,
                     actual: "",
-                    detail: "runner failed: ${m}",
+                    detail: capped_runner_detail(m),
                 })
             },
         }
@@ -137,32 +182,37 @@ pub fn run_eval_scored(
     runner: (str) -> Result<str, str>,
     scorer: (EvalCase, str) -> bool,
 ) -> Result<EvalReport, str> {
-    let names = Vec.new<str>()
-    for c in cases {
-        if c.name.is_empty() { return .Err("eval case has an empty name") }
-        if names.contains(c.name) {
-            return .Err("duplicate eval case name: ${c.name}")
-        }
-        names.push(c.name.clone())
+    match validate_eval_cases(cases) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
     }
     let results = Vec.new<EvalResult>()
     for c in cases {
         match runner(c.input) {
             .Ok(actual) => {
-                let passed = scorer(c, actual)
-                results.push(EvalResult {
-                    name: c.name.clone(),
-                    passed,
-                    actual: actual.clone(),
-                    detail: if passed { "scorer passed" } else { "scorer failed" },
-                })
+                if actual.len() > MAX_EVAL_ACTUAL_BYTES {
+                    results.push(EvalResult {
+                        name: c.name.clone(),
+                        passed: false,
+                        actual: "",
+                        detail: "runner output exceeds ${MAX_EVAL_ACTUAL_BYTES} bytes",
+                    })
+                } else {
+                    let passed = scorer(c, actual)
+                    results.push(EvalResult {
+                        name: c.name.clone(),
+                        passed,
+                        actual: actual.clone(),
+                        detail: if passed { "scorer passed" } else { "scorer failed" },
+                    })
+                }
             },
             .Err(m) => {
                 results.push(EvalResult {
                     name: c.name.clone(),
                     passed: false,
                     actual: "",
-                    detail: "runner failed: ${m}",
+                    detail: capped_runner_detail(m),
                 })
             },
         }
@@ -181,7 +231,7 @@ pub fn EvalReport.summary(report: EvalReport) -> str {
     )
     for result in report.results {
         let mark = if result.passed { "PASS" } else { "FAIL" }
-        lines.push("${mark} ${result.name}: ${result.detail}")
+        lines.push("${mark} ${escape_for_display(result.name)}: ${escape_for_display(result.detail)}")
     }
     std.text.join(lines, "\n")
 }

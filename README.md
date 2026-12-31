@@ -9,12 +9,11 @@ piece is testable against a mock.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-ai@v0.1.0 --name bloodstack_ai
-```
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
-Or vendor the package and add it as a path dependency in
-`package.blood`.
+```blood
+Dep { name: "bloodstack_ai", source: .Path { path: "../bloodstack-ai" }, caps: [] }
+```
 
 ## MCP client
 
@@ -185,8 +184,12 @@ or empty case names are refused before anything runs.
 surrogates, control characters, and non-JSON numbers are refused,
 with size (1 MiB) and depth (64) caps. `json_canonical` encodes
 with sorted keys and minimal escapes — the form used for pins,
-digests, and wire messages. `json_equal` compares structurally with
-numbers by value. `sha256_hex` is the digest helper.
+digests, and wire messages; it is iterative, so even a constructed
+value nested tens of thousands deep encodes without overflowing
+the stack. `json_equal` compares structurally with numbers by
+value; like schema lint/validation it fails closed past
+`MAX_JSON_TRAVERSE_DEPTH` (256) of constructed nesting instead of
+recursing without bound. `sha256_hex` is the digest helper.
 
 ## Mock transport
 
@@ -196,24 +199,91 @@ in `mock.requests`, and `mock.fail_with` makes every send fail.
 That is how this package's own tests assert that a denied call sent
 nothing.
 
+
+## Security model (AI/MCP boundary)
+
+- **Descriptor pins v2** (`pin_current_descriptors` /
+  `Client.with_descriptor_pins`): the pin hashes the *entire*
+  advertised descriptor — name, description, `inputSchema`,
+  `outputSchema`, annotations, future fields — bound to a server
+  fingerprint over endpoint + the whole `initialize` result
+  (identity, capabilities, instructions). A description-only
+  rug-pull, annotation flip, or instruction change is a mismatch;
+  the old tool list is left untouched and nothing is called.
+  First pinning requires passing the fingerprint the human verified
+  out-of-band. Optional HMAC-SHA256 pin MACs
+  (`pin_descriptor_mac`, `pin_schema_mac`, `pin_server_mac`,
+  `intact_with_key`) refuse pins rewritten consistently by someone
+  without the trust-store key.
+- **Scoped pre-approval**: `policy_scoped_allow([scoped_allow_path(
+  "read_file", "/path", "/data/"), scoped_allow_host(...)])`
+  constrains arguments by JSON pointer, path prefix (traversal
+  refused), host, byte cap, and optional descriptor-digest binding;
+  policies also carry `expires_at_ms` and `max_calls` (enforced via
+  `call_tool_at` with a clock + nonce; nonce replay is refused).
+  Destructive, open-world, or *unannotated* tools always need fresh
+  human approval, even under `allow_all` — server hints can only
+  raise, never lower, the approval bar. Unlisted tools cannot be
+  silently pre-approved; that needs explicit
+  `break_glass_unlisted` (audited).
+- **Approval digest** is domain-separated over server fingerprint,
+  tool, descriptor, schema, canonical arguments, nonce, and expiry;
+  every allow/deny/approve/completion decision is appended to
+  `client.audit_log()` (a full audit log refuses further calls).
+  Approval descriptions are control/bidi-escaped.
+- **Untrusted results**: tool text and server instructions are
+  `UntrustedText` with provenance; use `.delimited()` before model
+  context. Header fields are single tokens with `%`, `<`, and `>`
+  percent-encoded, so no field can forge or re-form a delimiter
+  marker against the header's own closing `>>>`. Content items, `isError`, and `structuredContent`
+  (validated against `outputSchema`) are parsed strictly
+  fail-closed, with text/item caps. A transport failure or deadline
+  overrun on `tools/call` is *outcome unknown*: retries block until
+  `acknowledge_outcome_unknown()`. Each call carries an
+  idempotency key in `_meta`. `notify_tools_list_changed()` blocks
+  calls until a re-list re-verifies pins; cursor cycles are refused.
+- **Schema lint**: the whole schema (every branch) is linted at
+  `tools/list` and before validation — unsupported keywords,
+  malformed `properties`/`items`/combinators, empty/permissive
+  schemas (opt in via `allow_permissive_schema`), and non-finite
+  bounds fail closed. Validation has a step budget and error cap;
+  numbers compare as exact decimals (`9007199254740993` ≠ `...992`
+  for `const`/`enum`/bounds) and `1e999` is refused at parse time.
+- **Chat import**: `messages_from_json` is untrusted by default —
+  imported system/tool/tool-call turns are downgraded to delimited
+  user data. `messages_from_json_trusted` preserves roles and
+  validates whole-conversation integrity (system only at start,
+  unique call ids, no orphan/duplicate results). Image URLs must be
+  https on a public host or a capped `data:image/...;base64` URI;
+  serialization fails hard on corrupt tool-call arguments.
+
 ## Limits
 
 - No built-in transport, provider client, or streaming: you supply
-  the send/receive closure and any model calls. Server-initiated
-  requests and notifications must be handled inside your transport;
-  the client expects exactly the matching response back.
+  the send/receive closure and any model calls. The transport must
+  bound its own allocation, deadline, and cancellation (a
+  synchronous closure cannot be preempted from inside); the client
+  enforces `max_response_bytes` before parsing and
+  `transport_deadline_ms` after the round-trip via `call_tool_timed`.
+  Server-initiated requests and notifications must be handled inside
+  your transport (call `notify_tools_list_changed()` for
+  `tools/list_changed`); the client expects exactly the matching
+  response back.
 - MCP surface is `initialize`, `ping`, `tools/list`, `tools/call`.
   Resources, prompts, sampling, and elicitation are not implemented.
 - Schema validation is the documented subset above and fails closed
   outside it; resolve `$ref`s before handing schemas to this
   package.
-- Tool result text extraction covers `text` content parts; other
-  part types are preserved verbatim in `content_json` / `raw_json`.
+- Tool result text extraction covers `text` content parts; known
+  non-text parts (`image`, `audio`, `resource_link`, `resource`) are
+  shape-checked and preserved in `content_json` / `raw_json`;
+  unknown content types fail closed.
 
 ## Tests
 
 ```bash
-blood test   # 27 tests, all against MockServer
+blood test --release   # 68 tests: unit, 16 seeded fuzz properties, regressions
+blood test --release -k fuzz --seeds 0:512   # wider fuzz seed sweep
 cd examples && blood run    # demo: mock server, pinned tool, approved call, eval
 ```
 

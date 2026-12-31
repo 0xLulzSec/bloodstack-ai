@@ -46,7 +46,15 @@ pub struct ClientConfig {
     max_response_bytes: u64 = 1048576,
     max_result_text_bytes: u64 = 262144,
     max_audit_records: u64 = 10000,
+    // Cap on remembered approval nonces. When full, new calls are
+    // refused -- never evict, eviction would re-enable replay of
+    // the evicted nonce. 0 refuses every call (fail closed).
+    max_used_nonces: u64 = 10000,
     approval_ttl_ms: u64 = 300000,
+    // Transport deadline budget for call_tool_timed; 0 = the host
+    // transport enforces its own deadline/cancellation. A synchronous
+    // closure cannot be preempted from inside this package.
+    transport_deadline_ms: u64 = 0,
 }
 
 pub struct Tool {
@@ -58,6 +66,16 @@ pub struct Tool {
     annotations_json: str = "",
     annotations_present: bool = false,
     read_only_hint: bool = false,
+    // False when inputSchema omits additionalProperties: extra
+    // arguments are then accepted by validation, so pre-approval
+    // is downgraded to fresh human approval.
+    additional_properties_declared: bool = false,
+    // True when there is no outputSchema or it declares
+    // additionalProperties. False: structuredContent may carry
+    // undeclared fields, so pre-approval is downgraded and extra
+    // fields are refused at result validation (see
+    // strict_output_schema).
+    output_additional_properties_declared: bool = true,
     destructive_hint: bool = false,
     open_world_hint: bool = false,
     // Canonical JSON of the entire advertised descriptor; descriptor
@@ -315,8 +333,28 @@ pub fn validate_policy(policy: ApprovalPolicy) -> Result<(), str> {
         if rule.prefix.is_empty() && rule.host.is_empty() && rule.max_bytes == 0 {
             return .Err("scoped rule for ${rule.tool} constrains nothing")
         }
-        if rule.prefix.contains("..") {
-            return .Err("scoped rule prefix must not contain ..")
+        if rule.prefix.contains("..") || rule.prefix.contains("\\")
+            || rule.prefix.contains("%") {
+            return .Err("scoped rule prefix must not contain .., backslash, or %")
+        }
+        if !rule.prefix.is_empty() && !rule.prefix.ends_with("/") {
+            return .Err("scoped rule path prefix must end with / (segment boundary)")
+        }
+        if !rule.host.is_empty() {
+            let wanted = lower_ascii(rule.host)
+            let base = if wanted.starts_with("*.") {
+                wanted[2..wanted.len()].clone()
+            } else {
+                wanted
+            }
+            if !valid_host_name(base) {
+                return .Err("scoped rule host is not a valid host name")
+            }
+            if host_is_private(base) || base.starts_with("fe80:")
+                || base.starts_with("fc") && base.contains(":")
+                || base.starts_with("fd") && base.contains(":") {
+                return .Err("scoped rule host must not be private/metadata")
+            }
         }
     }
     .Ok(())
@@ -337,20 +375,197 @@ fn json_pointer_get(root: Json, pointer: str) -> Option<Json> {
     .Some(current)
 }
 
+fn lower_ascii(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// A DNS host name this layer will match against: lowercase labels of
+// letters/digits/hyphens separated by single dots, no leading or
+// trailing dot or hyphen, no underscores or percent-encoding. An
+// IPv6 literal (without brackets) is also accepted as-is.
+fn valid_host_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.contains(":") {
+        // IPv6 literal: hex digits, colons, and dots only.
+        let i: u64 = 0
+        loop {
+            if i >= host.len() { break }
+            let b = host.byte(i)
+            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+                || b == 58 || b == 46
+            if !ok { return false }
+            i = i + 1
+        }
+        return true
+    }
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        return false
+    }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+            if !ok { return false }
+            i = i + 1
+        }
+    }
+    true
+}
+
+// The host a URL actually names, lowercased, or "" when the URL is
+// not a well-formed http(s) URL this layer will reason about. The
+// authority is everything up to the first /, ?, or #; userinfo ends
+// at the LAST @, so https://api.example.com@evil.com names evil.com,
+// never api.example.com. Ports must be numeric; backslashes (which
+// browsers treat as slashes in special schemes) refuse the URL.
+// ASCII case-insensitive prefix test by bytes: slicing value[0..8]
+// traps when byte 8 falls inside a multi-byte character.
+fn has_ascii_prefix_ci(value: str, prefix: str) -> bool {
+    if value.len() < prefix.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= prefix.len() { break }
+        let b = value.byte(i)
+        let lowered = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lowered != prefix.byte(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
 fn host_of_url(value: str) -> str {
+    if value.contains("\\") { return "" }
     let rest = value.clone()
-    if rest.starts_with("https://") { rest = rest[8..rest.len()].clone() }
-    else if rest.starts_with("http://") { rest = rest[7..rest.len()].clone() }
-    else { return "" }
+    if has_ascii_prefix_ci(value, "https://") {
+        rest = value[8..value.len()].clone()
+    } else if has_ascii_prefix_ci(value, "http://") {
+        rest = value[7..value.len()].clone()
+    } else {
+        return ""
+    }
     let end = rest.len()
     let i: u64 = 0
     loop {
         if i >= rest.len() { break }
         let b = rest.byte(i)
-        if b == 47 || b == 63 || b == 35 || b == 58 || b == 64 { end = i; break }
+        if b == 47 || b == 63 || b == 35 { end = i; break }
+        if b <= 32 || b == 127 { return "" }
         i = i + 1
     }
-    rest[0..end].clone()
+    let authority = rest[0..end].clone()
+    if authority.is_empty() { return "" }
+    // Strip userinfo: host starts after the last @.
+    let host_start: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= authority.len() { break }
+        if authority.byte(j) == 64 { host_start = j + 1 }
+        j = j + 1
+    }
+    let host_port = authority[host_start..authority.len()].clone()
+    if host_port.is_empty() { return "" }
+    let host = ""
+    if host_port.starts_with("[") {
+        // IPv6 literal with optional :port.
+        let close = host_port.len()
+        let k: u64 = 0
+        loop {
+            if k >= host_port.len() { break }
+            if host_port.byte(k) == 93 { close = k; break }
+            k = k + 1
+        }
+        if close >= host_port.len() { return "" }
+        host = lower_ascii(host_port[1..close].clone())
+        let tail = host_port[close + 1..host_port.len()].clone()
+        if !tail.is_empty() {
+            if !tail.starts_with(":") || tail.len() == 1 { return "" }
+            let port = tail[1..tail.len()].clone()
+            let q: u64 = 0
+            loop {
+                if q >= port.len() { break }
+                let b = port.byte(q)
+                if b < 48 || b > 57 { return "" }
+                q = q + 1
+            }
+        }
+    } else {
+        // At most one colon, separating a numeric port.
+        let colon = host_port.len()
+        let k: u64 = 0
+        loop {
+            if k >= host_port.len() { break }
+            if host_port.byte(k) == 58 {
+                if colon < host_port.len() { return "" }
+                colon = k
+            }
+            k = k + 1
+        }
+        if colon < host_port.len() {
+            if colon + 1 >= host_port.len() { return "" }
+            let port = host_port[colon + 1..host_port.len()].clone()
+            let q: u64 = 0
+            loop {
+                if q >= port.len() { break }
+                let b = port.byte(q)
+                if b < 48 || b > 57 { return "" }
+                q = q + 1
+            }
+            host = lower_ascii(host_port[0..colon].clone())
+        } else {
+            host = lower_ascii(host_port)
+        }
+    }
+    if !valid_host_name(host) { return "" }
+    host
+}
+
+fn hex_digit_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+// Percent-decode for traversal checking, or "" on a malformed escape
+// or a decoded control/NUL. Downstream tools commonly decode once,
+// so /data/%2e%2e/etc must be judged as /data/../etc here.
+fn percent_decoded(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 37 {
+            if i + 2 >= text.len() { return "" }
+            let hi = hex_digit_value(text.byte(i + 1))
+            let lo = hex_digit_value(text.byte(i + 2))
+            if hi < 0 || lo < 0 { return "" }
+            let decoded = (hi * 16 + lo).to_u8()
+            if decoded < 32 || decoded == 127 { return "" }
+            buf.push_byte(decoded)
+            i = i + 3
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? ""
 }
 
 fn scoped_rule_ok(rule: ScopedAllow, args: Json, canonical_args: str, descriptor_digest: str) -> bool {
@@ -364,24 +579,91 @@ fn scoped_rule_ok(rule: ScopedAllow, args: Json, canonical_args: str, descriptor
     if value is .None { return false }
     let text = value ?? ""
     if !rule.prefix.is_empty() {
-        if !text.starts_with(rule.prefix) { return false }
-        if text.contains("/../") || text.ends_with("/..") || text.contains("\\") {
+        if rule.prefix.contains("..") || rule.prefix.contains("\\")
+            || rule.prefix.contains("%") {
             return false
+        }
+        if !rule.prefix.ends_with("/") { return false }
+        if !text.starts_with(rule.prefix) { return false }
+        // Decode repeatedly (bounded): a downstream that decodes
+        // twice must not turn %252e%252e into a traversal we missed.
+        let decoded = text.clone()
+        let rounds: u64 = 0
+        loop {
+            if !decoded.contains("%") { break }
+            if rounds >= 3 { return false }
+            let next = percent_decoded(decoded)
+            if next.is_empty() {
+                // First decode malformed = refuse. A later one
+                // (e.g. literal %25 filename) just stops decoding;
+                // traversal found by then is still checked below.
+                if rounds == 0 { return false }
+                break
+            }
+            decoded = next
+            rounds = rounds + 1
+        }
+        if !decoded.starts_with(rule.prefix) { return false }
+        if decoded.contains("\\") { return false }
+        for segment in decoded.split("/") {
+            if segment == ".." || segment.starts_with("..;") {
+                return false
+            }
         }
     }
     if !rule.host.is_empty() {
         let host = host_of_url(text)
-        if host.is_empty() { return false }
-        if rule.host.starts_with("*.") {
-            let suffix = rule.host[1..rule.host.len()].clone()
-            if !host.ends_with(suffix) || host == suffix[1..suffix.len()].clone() {
+        if host.is_empty() || host_is_private(host) { return false }
+        let wanted = lower_ascii(rule.host)
+        if wanted.starts_with("*.") {
+            let base = wanted[2..wanted.len()].clone()
+            if !valid_host_name(base) { return false }
+            let suffix = ".${base}"
+            if !host.ends_with(suffix) { return false }
+            // The wildcard must cover at least one real label:
+            // ".example.com" and "example.com" do not match.
+            let covered = host[0..host.len() - suffix.len()].clone()
+            if covered.is_empty() || covered.starts_with(".")
+                || covered.ends_with(".") || covered.contains("..") {
                 return false
             }
-        } else if host != rule.host {
-            return false
+        } else {
+            if !valid_host_name(wanted) { return false }
+            if host != wanted { return false }
         }
     }
     true
+}
+
+fn sorted_join(names: Vec<str>) -> str {
+    let sorted = names.clone()
+    let i: u64 = 1
+    loop {
+        if i >= sorted.len() { break }
+        let j = i
+        loop {
+            if j == 0 || sorted[j - 1] <= sorted[j] { break }
+            let tmp_name = sorted[j - 1].clone()
+            sorted[j - 1] = sorted[j].clone()
+            sorted[j] = tmp_name
+            j = j - 1
+        }
+        i = i + 1
+    }
+    std.text.join(sorted, ",")
+}
+
+// Budget identity = the whole policy, order-insensitive for lists,
+// so reordering allow or tweaking scoped rules cannot mint a fresh
+// max_calls budget. A genuinely different policy is a different
+// budget by design; callers needing a hard cap must not hand the
+// model policy construction.
+fn policy_fingerprint(policy: ApprovalPolicy) -> str {
+    let scoped_text = ""
+    for rule in policy.scoped {
+        scoped_text.push("${rule.tool}|${rule.pointer}|${rule.prefix}|${rule.host}|${rule.max_bytes}|${rule.descriptor_digest};")
+    }
+    sha256_hex("bloodstack-policy-v1\u{0}${policy.mode}\u{0}${sorted_join(policy.allow)}\u{0}${sorted_join(policy.deny)}\u{0}${sorted_join(policy.require)}\u{0}${scoped_text}\u{0}${policy.require_scoped}\u{0}${policy.expires_at_ms}\u{0}${policy.max_calls}")
 }
 
 pub fn policy_require_approval() -> ApprovalPolicy {
@@ -405,24 +687,24 @@ pub fn policy_allow_all() -> ApprovalPolicy {
 
 pub fn ApprovalPolicy.decide(policy: ApprovalPolicy, tool_name: str) -> Decision {
     if policy.deny.contains(tool_name) {
-        return .Deny("${tool_name} is on the deny list")
+        return .Deny("${escape_for_display(tool_name)} is on the deny list")
     }
     if policy.mode == "deny_all" {
         return .Deny("approval policy denies every tool call")
     }
     if policy.require.contains(tool_name) {
-        return .NeedsApproval("${tool_name} always requires approval")
+        return .NeedsApproval("${escape_for_display(tool_name)} always requires approval")
     }
     if policy.mode == "allow_all" { return .Allow }
     if policy.mode == "allow_list" {
         if policy.allow.contains(tool_name) { return .Allow }
-        return .Deny("${tool_name} is not on the allow list")
+        return .Deny("${escape_for_display(tool_name)} is not on the allow list")
     }
     if policy.mode == "require_approval" {
         if policy.allow.contains(tool_name) { return .Allow }
-        return .NeedsApproval("${tool_name} requires approval")
+        return .NeedsApproval("${escape_for_display(tool_name)} requires approval")
     }
-    .Deny("unknown approval policy mode: ${policy.mode}")
+    .Deny("unknown approval policy mode: ${escape_for_display(policy.mode)}")
 }
 
 pub struct ApprovalRequest {
@@ -511,7 +793,7 @@ pub fn parse_response(text: str, expected_id: u64) -> Result<Json, str> {
         }
         // Server error text is untrusted: escape controls, cap length.
         let safe = escape_for_display(message_text ?? "")
-        if safe.len() > 512 { safe = safe[0..512].clone() }
+        if safe.len() > 512 { safe = safe[0..std.text.floor_char_boundary(safe, 512)].clone() }
         return .Err("rpc error ${json_canonical(code_node)}: ${safe}")
     }
     if result is .None { return .Err("response has neither result nor error") }
@@ -529,7 +811,13 @@ fn Client.request(
     let wire = build_request(id, method, params)
     let reply = match transport(wire) {
         .Ok(v) => v,
-        .Err(m) => return .Err("transport failed for ${method}: ${escape_for_display(m)}"),
+        .Err(m) => {
+            let safe = escape_for_display(m)
+            if safe.len() > 512 {
+                safe = safe[0..std.text.floor_char_boundary(safe, 512)].clone()
+            }
+            return .Err("transport failed for ${method}: ${safe}")
+        },
     }
     if reply.len() > c.config.max_response_bytes {
         return .Err("response for ${method} exceeds ${c.config.max_response_bytes} bytes")
@@ -546,7 +834,7 @@ fn Client.notify(
     let wire = build_notification(method, params)
     match transport(wire) {
         .Ok(_) => .Ok(()),
-        .Err(m) => .Err("transport failed for ${method}: ${m}"),
+        .Err(m) => .Err("transport failed for ${method}: ${escape_for_display(m)}"),
     }
 }
 
@@ -566,7 +854,7 @@ pub fn Client.initialize(
 ) -> Result<ServerInfo, str> {
     if c.initialized { return .Err("mcp client is already initialized") }
     if !supported_protocol_versions().contains(c.config.protocol_version) {
-        return .Err("unsupported protocol version requested: ${c.config.protocol_version}")
+        return .Err("unsupported protocol version requested: ${escape_for_display(c.config.protocol_version)}")
     }
     let params = json_obj([
         ("protocolVersion", json_str(c.config.protocol_version)),
@@ -694,6 +982,13 @@ fn parse_tool(node: Json, allow_permissive: bool) -> Result<Tool, str> {
         name: name.clone(),
         input_schema: schema,
         raw_canonical: json_canonical(node),
+        // MCP defaults: absent hints mean destructive + open-world.
+        // Empty/partial annotations must not lower the approval bar;
+        // only explicit false hints do.
+        destructive_hint: true,
+        open_world_hint: true,
+        additional_properties_declared:
+            schema.get("additionalProperties") is .Some(_),
     }
     let description_node = node.get("description")
     if description_node is .Some(d) {
@@ -721,7 +1016,9 @@ fn parse_tool(node: Json, allow_permissive: bool) -> Result<Tool, str> {
         if !out_lint.ok {
             return .Err("tool ${name} outputSchema is invalid: ${std.text.join(out_lint.errors, "; ")}")
         }
-        tool.output_schema = .Some(o)
+        tool.output_schema = .Some(o.clone())
+        tool.output_additional_properties_declared =
+            o.get("additionalProperties") is .Some(_)
     }
     let annotations_node = node.get("annotations")
     if annotations_node is .Some(a) {
@@ -924,6 +1221,60 @@ pub fn Client.find_tool(c: Client, name: str) -> Option<Tool> {
     .None
 }
 
+// outputSchema with additionalProperties injected as false
+// wherever an object schema (root, under properties, or under
+// items) omits it: undeclared structuredContent fields are then
+// a validation violation instead of silently reaching the caller
+// or model. Combinator branches (allOf/anyOf/oneOf/not) are left
+// alone -- injecting false there breaks partial-property
+// composition; a server using combinators must declare
+// additionalProperties itself or the root downgrade applies.
+fn strict_output_schema(schema: Json, depth: u64) -> Json {
+    if depth > MAX_JSON_TRAVERSE_DEPTH { return schema.clone() }
+    match schema {
+        .Obj(pairs) => {
+            let out = Vec.new<(str, Json)>()
+            let has_additional = false
+            let is_object = false
+            for pair in pairs {
+                if pair.0 == "additionalProperties" {
+                    has_additional = true
+                }
+                if pair.0 == "properties" { is_object = true }
+                if pair.0 == "type" {
+                    let t = pair.1.as_str() ?? ""
+                    if t == "object" { is_object = true }
+                }
+            }
+            for pair in pairs {
+                if pair.0 == "properties" {
+                    match pair.1 {
+                        .Obj(props) => {
+                            let strict_props = Vec.new<(str, Json)>()
+                            for prop in props {
+                                strict_props.push((prop.0.clone(),
+                                    strict_output_schema(prop.1, depth + 1)))
+                            }
+                            out.push((pair.0.clone(), Json.Obj(strict_props)))
+                        },
+                        _ => out.push((pair.0.clone(), pair.1.clone())),
+                    }
+                } else if pair.0 == "items" {
+                    out.push((pair.0.clone(),
+                        strict_output_schema(pair.1, depth + 1)))
+                } else {
+                    out.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            if is_object && !has_additional {
+                out.push(("additionalProperties", Json.Bool(false)))
+            }
+            Json.Obj(out)
+        },
+        _ => schema.clone(),
+    }
+}
+
 pub struct ToolResult {
     // True when the server reported a tool-level error. That is a
     // normal result for the model to see, not a client failure.
@@ -979,7 +1330,9 @@ pub fn Client.call_tool_at(
     if c.outcome_unknown {
         return .Err("previous tool call outcome is unknown; human must acknowledge before retrying")
     }
-    if c.audit.len() >= c.config.max_audit_records {
+    // One call appends at least decision + completion records;
+    // refuse up front rather than silently dropping the completion.
+    if c.audit.len() + 2 > c.config.max_audit_records {
         return .Err("audit log is full; refusing unaudited tool call")
     }
     match validate_policy(policy) {
@@ -1002,6 +1355,8 @@ pub fn Client.call_tool_at(
     let descriptor_digest = ""
     let annotations_json = ""
     let annotations_present = false
+    let additional_declared = false
+    let output_additional_declared = true
     let destructive = false
     let open_world = false
     let output_schema = Option<Json>.None
@@ -1011,6 +1366,9 @@ pub fn Client.call_tool_at(
         descriptor_digest = pin_descriptor(tool, c.server.fingerprint).digest
         annotations_json = tool.annotations_json.clone()
         annotations_present = tool.annotations_present
+        additional_declared = tool.additional_properties_declared
+        output_additional_declared =
+            tool.output_additional_properties_declared
         destructive = tool.destructive_hint
         open_world = tool.open_world_hint
         output_schema = tool.output_schema.clone()
@@ -1031,9 +1389,20 @@ pub fn Client.call_tool_at(
     } else {
         nonce.clone()
     }
+    if effective_nonce.len() > 256 {
+        return .Err("approval nonce exceeds 256 bytes")
+    }
     if c.used_nonces.contains(effective_nonce) {
         c.record_audit("call_denied_nonce_replay", name, "", effective_nonce, now_ms)
         return .Err("approval nonce already used: ${escape_for_display(effective_nonce)}")
+    }
+    if c.used_nonces.len() >= c.config.max_used_nonces {
+        // Refuse rather than evict: forgetting a nonce would let
+        // it be replayed. A fresh Client (new session) is the
+        // intended reset, after human review of the audit log.
+        c.record_audit("call_denied_nonce_cap", name, "",
+            "used nonce cap reached", now_ms)
+        return .Err("used nonce cap reached; refusing call rather than forgetting nonces")
     }
     let expires_at_ms: u64 = if now_ms > 0 { now_ms + c.config.approval_ttl_ms } else { 0 }
     let approval_digest = sha256_hex(
@@ -1063,6 +1432,14 @@ pub fn Client.call_tool_at(
         if tool_node is .Some(_) && (!annotations_present || destructive || open_world) {
             downgrade = "tool is destructive, open-world, or unannotated; fresh approval required"
         }
+        if tool_node is .Some(_) && !additional_declared
+            && !c.config.allow_permissive_schema {
+            downgrade = "tool schema does not declare additionalProperties; fresh approval required"
+        }
+        if tool_node is .Some(_) && !output_additional_declared
+            && !c.config.allow_permissive_schema {
+            downgrade = "tool outputSchema does not declare additionalProperties; fresh approval required"
+        }
         if policy.expires_at_ms > 0 && (now_ms == 0 || now_ms > policy.expires_at_ms) {
             downgrade = "pre-approval expired or clock unavailable"
         }
@@ -1078,10 +1455,32 @@ pub fn Client.call_tool_at(
         if policy.require_scoped && rules_for_tool == 0 {
             downgrade = "pre-approval requires a scoped rule for ${name}"
         }
+        if policy.require_scoped {
+            // A scoped rule constrains only its pointer; any other
+            // top-level argument would ride along unconstrained.
+            match args {
+                .Obj(pairs) => {
+                    for pair in pairs {
+                        let covered = false
+                        for rule in policy.scoped {
+                            if rule.tool == name
+                                && (rule.pointer == "/${pair.0}"
+                                    || rule.pointer.starts_with("/${pair.0}/")) {
+                                covered = true
+                            }
+                        }
+                        if !covered {
+                            downgrade = "argument ${escape_for_display(pair.0)} is outside scoped pre-approval for ${name}"
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
         if downgrade.is_empty() {
             // max_calls accounting per policy fingerprint + tool.
             if policy.max_calls > 0 {
-                let key = "${sha256_hex("${policy.mode}|${std.text.join(policy.allow, ",")}|${policy.expires_at_ms}|${policy.max_calls}")}|${name}"
+                let key = "${policy_fingerprint(policy)}|${name}"
                 let used: u64 = 0
                 let found = false
                 let idx: u64 = 0
@@ -1109,7 +1508,7 @@ pub fn Client.call_tool_at(
     }
     match decision {
         .Allow => {
-            c.record_audit("call_preapproved", name, approval_digest, canonical_args, now_ms)
+            c.record_audit("call_preapproved", name, approval_digest, "pre-approved; arguments bound by approval digest", now_ms)
         },
         .Deny(reason) => {
             c.record_audit("call_denied_policy", name, approval_digest, reason, now_ms)
@@ -1194,20 +1593,34 @@ pub fn Client.call_tool_at(
                 } else if kind == "image" || kind == "audio" {
                     let data_node = item.get("data")
                     let mime_node = item.get("mimeType")
-                    let data_ok = data_node is .Some(d) && d.as_str() is .Some(_)
-                    let mime_ok = mime_node is .Some(m) && m.as_str() is .Some(_)
+                    let data_text = if data_node is .Some(d) { d.as_str() ?? "" } else { "" }
+                    let mime_text = if mime_node is .Some(m) { m.as_str() ?? "" } else { "" }
+                    let mime_ok = mime_text.starts_with("${kind}/")
+                    let data_ok = !data_text.is_empty()
+                    let bi: u64 = 0
+                    loop {
+                        if bi >= data_text.len() { break }
+                        let bb = data_text.byte(bi)
+                        let bok = (bb >= 65 && bb <= 90) || (bb >= 97 && bb <= 122)
+                            || (bb >= 48 && bb <= 57) || bb == 43 || bb == 47 || bb == 61
+                        if !bok { data_ok = false; break }
+                        bi = bi + 1
+                    }
                     if !data_ok || !mime_ok {
                         c.outcome_unknown = true
-                        return .Err("${kind} content item needs string data and mimeType (outcome unknown)")
+                        return .Err("${kind} content item needs base64 data and ${kind}/* mimeType (outcome unknown)")
                     }
                 } else if kind == "resource_link" {
                     let uri_node = item.get("uri")
                     let name_node2 = item.get("name")
-                    let uri_ok = uri_node is .Some(u) && u.as_str() is .Some(_)
+                    let uri_text = if uri_node is .Some(u) { u.as_str() ?? "" } else { "" }
+                    // Never hand the caller a fetchable-looking
+                    // file:/javascript:/data: URI from a server.
+                    let uri_ok = uri_text.starts_with("https://")
                     let name_ok = name_node2 is .Some(n) && n.as_str() is .Some(_)
                     if !uri_ok || !name_ok {
                         c.outcome_unknown = true
-                        return .Err("resource_link content item needs string uri and name (outcome unknown)")
+                        return .Err("resource_link content item needs https uri and string name (outcome unknown)")
                     }
                 } else if kind == "resource" {
                     let resource_node = item.get("resource")
@@ -1251,7 +1664,15 @@ pub fn Client.call_tool_at(
             c.outcome_unknown = true
             return .Err("tool ${name} declared outputSchema but returned no structuredContent (outcome unknown)")
         }
-        let check = validate_mode(structured_node ?? Json.Null, out_schema, c.config.allow_permissive_schema)
+        // Unless the caller explicitly opted into permissive
+        // schemas, undeclared output fields fail validation even
+        // when outputSchema omits additionalProperties.
+        let effective_schema = if c.config.allow_permissive_schema {
+            out_schema.clone()
+        } else {
+            strict_output_schema(out_schema, 0)
+        }
+        let check = validate_mode(structured_node ?? Json.Null, effective_schema, c.config.allow_permissive_schema)
         if !check.ok {
             c.outcome_unknown = true
             return .Err("structuredContent for ${name} violates outputSchema: ${std.text.join(check.errors, "; ")} (outcome unknown)")
@@ -1263,6 +1684,31 @@ pub fn Client.call_tool_at(
     c.record_audit("call_completed", name, approval_digest,
         if out.is_error { "tool error" } else { "ok" }, now_ms)
     .Ok(out)
+}
+
+// call_tool with a caller clock: measures elapsed time across the
+// transport round-trip; exceeding transport_deadline_ms marks the
+// outcome unknown (the tool may have executed) and blocks retries.
+pub fn Client.call_tool_timed(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+    policy: ApprovalPolicy,
+    name: str,
+    arguments_json: str,
+    approver: (ApprovalRequest) -> bool,
+    clock: () -> u64,
+    nonce: str,
+) -> Result<ToolResult, str> {
+    let start = clock()
+    let result = c.call_tool_at(transport, policy, name, arguments_json, approver, start, nonce)
+    let end = clock()
+    if c.config.transport_deadline_ms > 0 && end > start
+        && end - start > c.config.transport_deadline_ms {
+        c.outcome_unknown = true
+        c.record_audit("call_deadline_exceeded", name, "", "elapsed ${end - start}ms", end)
+        return .Err("transport deadline exceeded for ${name}; outcome unknown, retry blocked")
+    }
+    result
 }
 
 // ---------- mock transport (tests and demos) ----------
@@ -1292,5 +1738,5 @@ pub fn MockServer.handle(mut m: MockServer, request: str) -> Result<str, str> {
             return .Ok(route.1.clone())
         }
     }
-    .Err("mock transport: no route matched request: ${request}")
+    .Err("mock transport: no route matched request")
 }

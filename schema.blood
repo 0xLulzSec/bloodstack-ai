@@ -112,7 +112,11 @@ fn schema_pairs(schema: Json) -> Vec<(str, Json)> {
 // in unvisited branches, empty/permissive schemas, non-finite bounds.
 // A schema that only fails when a particular branch is exercised is
 // refused up front (list_tools runs this on every advertised schema).
-fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: bool) {
+fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: bool, depth: u64) {
+    if depth > MAX_JSON_TRAVERSE_DEPTH {
+        st.push_err("${path}: schema nested too deeply")
+        return
+    }
     if !st.step(path) { return }
     if schema is .Bool(b) {
         if b && !allow_permissive {
@@ -131,7 +135,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
     }
     for pair in pairs {
         if !is_supported(pair.0) {
-            st.push_err("${path}: unsupported schema keyword: ${pair.0}")
+            st.push_err("${path}: unsupported schema keyword: ${escape_for_display(pair.0)}")
         }
     }
     let type_node = schema.get("type")
@@ -140,7 +144,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
         match t {
             .Str(name) => {
                 if !valid.contains(name) {
-                    st.push_err("${path}: unknown schema type: ${name}")
+                    st.push_err("${path}: unknown schema type: ${escape_for_display(name)}")
                 }
             },
             .Arr(items) => {
@@ -153,7 +157,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
                     if name is .None || !valid.contains(name ?? "") {
                         st.push_err("${path}: schema type entries must be known type names")
                     } else if seen.contains(name ?? "") {
-                        st.push_err("${path}: duplicate schema type: ${name ?? ""}")
+                        st.push_err("${path}: duplicate schema type: ${escape_for_display(name ?? "")}")
                     } else {
                         seen.push((name ?? "").clone())
                     }
@@ -196,7 +200,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
             st.push_err("${path}: schema properties must be an object")
         } else {
             for pair in schema_pairs(props) {
-                lint_at(pair.1, "${path}.properties.${pair.0}", mut st, allow_permissive)
+                lint_at(pair.1, "${path}.properties.${escape_for_display(pair.0)}", mut st, allow_permissive, depth + 1)
             }
         }
     }
@@ -210,7 +214,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
                     if name is .None || (name ?? "").is_empty() {
                         st.push_err("${path}: schema required entries must be non-empty strings")
                     } else if seen.contains(name ?? "") {
-                        st.push_err("${path}: duplicate required property: ${name ?? ""}")
+                        st.push_err("${path}: duplicate required property: ${escape_for_display(name ?? "")}")
                     } else {
                         seen.push((name ?? "").clone())
                     }
@@ -221,13 +225,13 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
     }
     let additional_node = schema.get("additionalProperties")
     if additional_node is .Some(additional) {
-        if !(additional is .Bool(_)) {
-            lint_at(additional, "${path}.additionalProperties", mut st, allow_permissive)
-        }
+        // Boolean true is permissive here exactly as items: true is;
+        // both need the explicit allow_permissive opt-in.
+        lint_at(additional, "${path}.additionalProperties", mut st, allow_permissive, depth + 1)
     }
     let items_node = schema.get("items")
     if items_node is .Some(item_schema) {
-        lint_at(item_schema, "${path}.items", mut st, allow_permissive)
+        lint_at(item_schema, "${path}.items", mut st, allow_permissive, depth + 1)
     }
     for key in ["allOf", "anyOf", "oneOf"] {
         let node = schema.get(key)
@@ -240,7 +244,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
                     let i: u64 = 0
                     loop {
                         if i >= subs.len() { break }
-                        lint_at(subs[i], "${path}.${key}[${i}]", mut st, allow_permissive)
+                        lint_at(subs[i], "${path}.${key}[${i}]", mut st, allow_permissive, depth + 1)
                         i = i + 1
                     }
                 },
@@ -250,7 +254,7 @@ fn lint_at(schema: Json, path: str, mut st: ValidateState, allow_permissive: boo
     }
     let not_node = schema.get("not")
     if not_node is .Some(sub) {
-        lint_at(sub, "${path}.not", mut st, allow_permissive)
+        lint_at(sub, "${path}.not", mut st, allow_permissive, depth + 1)
     }
 }
 
@@ -260,15 +264,31 @@ pub fn lint_schema(schema: Json) -> Validation {
 
 pub fn lint_schema_mode(schema: Json, allow_permissive: bool) -> Validation {
     let st = ValidateState {}
+    if json_has_duplicate_keys(schema) {
+        st.push_err("$$: schema contains duplicate object keys")
+        return Validation { ok: false, errors: st.errors.clone() }
+    }
     if json_canonical(schema).len() > MAX_SCHEMA_BYTES {
         st.push_err("$$: schema exceeds ${MAX_SCHEMA_BYTES} bytes")
         return Validation { ok: false, errors: st.errors.clone() }
     }
-    lint_at(schema, "$$", mut st, allow_permissive)
+    lint_at(schema, "$$", mut st, allow_permissive, 0)
     Validation { ok: st.errors.is_empty(), errors: st.errors.clone() }
 }
 
-fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
+fn merge_probe(mut st: ValidateState, probe: ValidateState, path: str) {
+    st.steps = probe.steps
+    if probe.exceeded && !st.exceeded {
+        st.exceeded = true
+        st.push_err("${path}: schema validation step budget exceeded")
+    }
+}
+
+fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState, depth: u64) {
+    if depth > MAX_JSON_TRAVERSE_DEPTH {
+        st.push_err("${path}: value or schema nested too deeply")
+        return
+    }
     if !st.step(path) { return }
     if v.kind() == "number" && !json_number_is_finite(v) {
         st.push_err("${path}: number is outside the finite range")
@@ -286,7 +306,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
     }
     for pair in schema_pairs(schema) {
         if !is_supported(pair.0) {
-            st.push_err("${path}: unsupported schema keyword: ${pair.0}")
+            st.push_err("${path}: unsupported schema keyword: ${escape_for_display(pair.0)}")
             return
         }
     }
@@ -325,7 +345,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
     let const_node = schema.get("const")
     if const_node is .Some(c) {
         if !json_equal(v, c) {
-            st.push_err("${path}: expected constant ${json_canonical(c)}")
+            st.push_err("${path}: expected constant ${escape_for_display(json_canonical(c))}")
         }
     }
     let enum_node = schema.get("enum")
@@ -382,7 +402,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                         if bound.2 { c <= 0 } else { c < 0 }
                     }
                     if bad {
-                        st.push_err("${path}: number violates ${bound.0} ${json_canonical(n)}")
+                        st.push_err("${path}: number violates ${bound.0} ${escape_for_display(json_canonical(n))}")
                     }
                 }
             }
@@ -410,7 +430,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                 let i: u64 = 0
                 loop {
                     if i >= items.len() { break }
-                    validate_at(items[i], item_schema, "${path}[${i}]", mut st)
+                    validate_at(items[i], item_schema, "${path}[${i}]", mut st, depth + 1)
                     i = i + 1
                 }
             }
@@ -437,7 +457,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                         for name_node in names {
                             let name = name_node.as_str() ?? ""
                             if name.is_empty() || v.get(name) is .None {
-                                st.push_err("${path}: missing required property: ${name}")
+                                st.push_err("${path}: missing required property: ${escape_for_display(name)}")
                             }
                         }
                     },
@@ -454,7 +474,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                     declared.push(pair.0.clone())
                     let child = v.get(pair.0)
                     if child is .Some(c) {
-                        validate_at(c, pair.1, "${path}.${pair.0}", mut st)
+                        validate_at(c, pair.1, "${path}.${escape_for_display(pair.0)}", mut st, depth + 1)
                     }
                 }
             }
@@ -463,9 +483,9 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                 for pair in pairs {
                     if declared.contains(pair.0) { continue }
                     if additional is .Bool(false) {
-                        st.push_err("${path}: additional property is not allowed: ${pair.0}")
+                        st.push_err("${path}: additional property is not allowed: ${escape_for_display(pair.0)}")
                     } else if !(additional is .Bool(true)) {
-                        validate_at(pair.1, additional, "${path}.${pair.0}", mut st)
+                        validate_at(pair.1, additional, "${path}.${escape_for_display(pair.0)}", mut st, depth + 1)
                     }
                 }
             }
@@ -477,7 +497,7 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
     if all_node is .Some(all) {
         match all {
             .Arr(subs) => {
-                for sub in subs { validate_at(v, sub, path, mut st) }
+                for sub in subs { validate_at(v, sub, path, mut st, depth + 1) }
             },
             _ => st.push_err("${path}: schema allOf must be an array"),
         }
@@ -489,9 +509,8 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                 let passed = false
                 for sub in subs {
                     let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
-                    validate_at(v, sub, path, mut probe)
-                    st.steps = probe.steps
-                    st.exceeded = probe.exceeded
+                    validate_at(v, sub, path, mut probe, depth + 1)
+                    merge_probe(mut st, probe, path)
                     if probe.errors.is_empty() { passed = true }
                 }
                 if !passed {
@@ -508,9 +527,8 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
                 let count: u64 = 0
                 for sub in subs {
                     let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
-                    validate_at(v, sub, path, mut probe)
-                    st.steps = probe.steps
-                    st.exceeded = probe.exceeded
+                    validate_at(v, sub, path, mut probe, depth + 1)
+                    merge_probe(mut st, probe, path)
                     if probe.errors.is_empty() { count = count + 1 }
                 }
                 if count != 1 {
@@ -523,9 +541,8 @@ fn validate_at(v: Json, schema: Json, path: str, mut st: ValidateState) {
     let not_node = schema.get("not")
     if not_node is .Some(sub) {
         let probe = ValidateState { steps: st.steps, exceeded: st.exceeded }
-        validate_at(v, sub, path, mut probe)
-        st.steps = probe.steps
-        st.exceeded = probe.exceeded
+        validate_at(v, sub, path, mut probe, depth + 1)
+        merge_probe(mut st, probe, path)
         if probe.errors.is_empty() {
             st.push_err("${path}: value matches the forbidden not schema")
         }
@@ -541,8 +558,14 @@ pub fn validate(v: Json, schema: Json) -> Validation {
 pub fn validate_mode(v: Json, schema: Json, allow_permissive: bool) -> Validation {
     let lint = lint_schema_mode(schema, allow_permissive)
     if !lint.ok { return lint }
+    if json_has_duplicate_keys(v) {
+        return Validation {
+            ok: false,
+            errors: ["$$: value contains duplicate object keys"],
+        }
+    }
     let st = ValidateState {}
-    validate_at(v, schema, "$$", mut st)
+    validate_at(v, schema, "$$", mut st, 0)
     Validation { ok: st.errors.is_empty(), errors: st.errors.clone() }
 }
 
@@ -588,7 +611,13 @@ pub fn pin_schema_json(name: str, schema_json: str) -> Result<SchemaPin, str> {
 // A pin whose stored canonical text no longer hashes to its digest
 // was tampered with or corrupted; refuse it.
 pub fn SchemaPin.intact(pin: SchemaPin) -> bool {
-    !pin.name.is_empty() && sha256_hex(pin.canonical) == pin.digest
+    if pin.name.is_empty() || sha256_hex(pin.canonical) != pin.digest {
+        return false
+    }
+    match json_parse(pin.canonical) {
+        .Ok(schema) => json_canonical(schema) == pin.canonical,
+        .Err(_) => false,
+    }
 }
 
 pub fn pin_schema_mac(name: str, schema: Json, key: str) -> SchemaPin {

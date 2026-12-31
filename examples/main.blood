@@ -12,7 +12,7 @@ fn demo_server() -> MockServer {
         ),
         (
             "\"method\":\"tools/list\"",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"add\",\"description\":\"Add two integers\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}}]}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"add\",\"description\":\"Add two integers\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}}]}}",
         ),
         (
             "\"method\":\"tools/call\"",
@@ -44,15 +44,18 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     for tool in tools {
         std.sys.Stdio.write_out("tool: ${tool.name} - ${tool.description}\n")?
     }
-    let pins = match client.pin_current_tools() {
+    // First pin: in real use, show server.fingerprint to the human
+    // and pin only after out-of-band confirmation.
+    std.sys.Stdio.write_out("server fingerprint: ${server.fingerprint}\n")?
+    let pinned = match client.pin_current_descriptors(server.fingerprint) {
         .Ok(p) => p,
         .Err(m) => {
             std.sys.Stdio.write_out("pinning failed: ${m}\n")?
             return
         },
     }
-    for pin in pins {
-        std.sys.Stdio.write_out("pinned ${pin.name} sha256:${pin.digest}\n")?
+    for pin in pinned.1 {
+        std.sys.Stdio.write_out("pinned descriptor ${pin.name} sha256:${pin.digest}\n")?
     }
     let result = match client.call_tool(
         { req => mock.handle(req) },

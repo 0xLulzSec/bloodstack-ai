@@ -33,7 +33,7 @@ pub fn role_from_name(name: str) -> Result<Role, str> {
     if name == "user" { return .Ok(.User) }
     if name == "assistant" { return .Ok(.Assistant) }
     if name == "tool" { return .Ok(.Tool) }
-    .Err("unknown chat role: ${name}")
+    .Err("unknown chat role: ${escape_for_display(name)}")
 }
 
 pub enum ContentPart {
@@ -134,7 +134,7 @@ pub fn valid_image_url(url: str) -> bool {
         }
         return false
     }
-    if !url.starts_with("https://") { return false }
+    if !url.starts_with("https://") || url.contains("\\") { return false }
     let rest = url[8..url.len()].clone()
     if rest.is_empty() || rest.contains("@") { return false }
     let host_end = rest.len()
@@ -142,14 +142,88 @@ pub fn valid_image_url(url: str) -> bool {
     loop {
         if i >= rest.len() { break }
         let b = rest.byte(i)
-        if b == 47 || b == 63 || b == 35 || b == 58 { host_end = i; break }
+        if b == 47 || b == 63 || b == 35 { host_end = i; break }
         if b < 33 || b == 127 { return false }
         i = i + 1
     }
-    let host = rest[0..host_end].clone()
-    if host.is_empty() || host_is_private(host) { return false }
-    // Host must look like a DNS name or public IP literal.
-    if !host.contains(".") { return false }
+    let authority = rest[0..host_end].clone()
+    // Optional numeric port, in range; bracket IPv6 refused here
+    // (fail closed rather than half-parsing literals).
+    let host = authority.clone()
+    if authority.contains(":") {
+        let parts = authority.split(":")
+        if parts.len() != 2 { return false }
+        host = parts[0].clone()
+        let port = parts[1].clone()
+        if port.is_empty() || port.len() > 5 { return false }
+        let parsed: Option<i64> = try std.num.parse_i64(port)
+        let n = parsed ?? -1
+        if n < 1 || n > 65535 { return false }
+        // parse_i64 accepts signs/leading zeros; digits only.
+        let k: u64 = 0
+        loop {
+            if k >= port.len() { break }
+            let b = port.byte(k)
+            if b < 48 || b > 57 { return false }
+            k = k + 1
+        }
+    }
+    // DNS is case-insensitive and a trailing dot is the same host:
+    // LOCALHOST. / Metadata.Google.Internal. must not slip past.
+    let lowered = lower_ascii(host)
+    let bare = if lowered.ends_with(".") {
+        lowered[0..lowered.len() - 1].clone()
+    } else {
+        lowered
+    }
+    if bare.is_empty() || host_is_private(bare) { return false }
+    if !bare.contains(".") { return false }
+    // Labels: letters/digits/hyphen only (no %, _, hex/octal tricks).
+    // All-numeric dotted forms must be canonical public IPv4:
+    // 0177.0.0.1 and 0x7f.0.0.1 are loopback to many resolvers.
+    let all_numeric = true
+    for label in bare.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        let label_numeric = true
+        let k: u64 = 0
+        loop {
+            if k >= label.len() { break }
+            let b = label.byte(k)
+            let digit = b >= 48 && b <= 57
+            let ok = digit || (b >= 97 && b <= 122) || b == 45
+            if !ok { return false }
+            if !digit { label_numeric = false }
+            k = k + 1
+        }
+        if !label_numeric { all_numeric = false }
+        if label_numeric && label.len() > 1 && label.starts_with("0") {
+            return false
+        }
+        if label.starts_with("0x") { return false }
+    }
+    // A numeric final label makes this an IP form, not a DNS name:
+    // every label must then be canonical decimal (checked above).
+    let labels = bare.split(".")
+    let last = labels[labels.len() - 1].clone()
+    let last_numeric = true
+    let lk: u64 = 0
+    loop {
+        if lk >= last.len() { break }
+        let b = last.byte(lk)
+        if b < 48 || b > 57 { last_numeric = false }
+        lk = lk + 1
+    }
+    if last_numeric && !all_numeric { return false }
+    if all_numeric {
+        let parts = bare.split(".")
+        if parts.len() != 4 { return false }
+        for part in parts {
+            let parsed: Option<i64> = try std.num.parse_i64(part)
+            let n = parsed ?? -1
+            if n < 0 || n > 255 { return false }
+        }
+    }
     true
 }
 
@@ -235,7 +309,7 @@ pub fn Message.validate(msg: Message) -> Validation {
                     errors.push("image url must be https (public host) or a capped data:image uri")
                 }
                 if !(detail == "" || detail == "low" || detail == "high" || detail == "auto") {
-                    errors.push("image detail must be low, high, or auto: ${detail}")
+                    errors.push("image detail must be low, high, or auto: ${escape_for_display(detail)}")
                 }
                 if msg.role is .Tool || msg.role is .System {
                     errors.push("image parts belong in user or assistant messages")
@@ -462,7 +536,7 @@ fn part_from_json(node: Json) -> Result<ContentPart, str> {
             is_error,
         })
     }
-    .Err("unknown content part type: ${kind}")
+    .Err("unknown content part type: ${escape_for_display(kind)}")
 }
 
 // Default import is UNTRUSTED: system/tool/assistant-tool-call turns
@@ -525,7 +599,7 @@ fn message_from_json_mode(node: Json, trusted: bool) -> Result<Message, str> {
     for part in msg.parts {
         if part is .ToolCall { .. } { has_tool_call = true }
     }
-    if msg.role is .System || msg.role is .Tool || has_tool_call {
+    if msg.role is .System || msg.role is .Tool || msg.role is .Assistant || has_tool_call {
         let body = msg.text()
         let rendered = if body.is_empty() { json_canonical(node) } else { body }
         let untrusted = UntrustedText {
