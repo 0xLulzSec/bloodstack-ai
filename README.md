@@ -214,7 +214,7 @@ nothing.
 
 ```bash
 blood test   # 27 tests, all against MockServer
-blood run    # demo: mock server, pinned tool, approved call, eval
+cd examples && blood run    # demo: mock server, pinned tool, approved call, eval
 ```
 
 Tested with Blood toolchain 0.0.28. MIT licensed; see `LICENSE`.
