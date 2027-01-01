@@ -1,15 +1,16 @@
 # bloodstack-ai
 
 The AI layer in **pure Blood Lang**: an MCP (Model Context Protocol)
-JSON-RPC client core, JSON Schema validation and schema pinning, an
-approval gate for tool calls, provider-agnostic chat message types,
-and an eval harness. No dependencies, no network or process I/O of
-its own — the caller supplies transport and provider calls, so every
-piece is testable against a mock.
+JSON-RPC client core (tools, resources, prompts), JSON Schema
+validation and schema pinning, an approval gate for tool calls,
+provider-agnostic chat message types, an OpenAI-compatible provider
+client with SSE streaming, and an eval harness. No dependencies, no
+network or process I/O of its own — the caller supplies the transport
+closure, so every piece is testable against a local mock.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_ai", source: .Path { path: "../bloodstack-ai" }, caps: [] }
@@ -23,7 +24,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-ai"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -95,6 +96,24 @@ Operations:
 - `Client.ping(transport)`, plus pure envelope helpers
   `build_request`, `build_notification`, `parse_response` for custom
   transports.
+- `Client.list_resources(transport)`,
+  `Client.list_resource_templates(transport)`, and
+  `Client.read_resource(transport, uri)` — capability-gated (the
+  server must have advertised `resources`), cursor-paginated with
+  duplicate/cycle refusal, hostile URIs (private https, script/data
+  schemes, cleartext http, credential-bearing authorities) refused,
+  contents exactly one of text/blob with canonical base64, content
+  URI must match the request, text wrapped as `UntrustedText`, and
+  every read audited. `notify_resources_list_changed()` blocks
+  reads until a re-list.
+- `Client.list_prompts(transport)` and
+  `Client.get_prompt(transport, name, arguments_json)` —
+  capability-gated, the prompt must have been listed first,
+  required arguments enforced and unknown/non-string arguments
+  refused before the transport is touched, prompt messages keep
+  only `user`/`assistant` roles (a server prompt is never a system
+  instruction), content shapes checked strictly, text wrapped as
+  `UntrustedText`, and every get audited.
 
 `call_tool` fails closed, in this order, and touches the transport
 only at the end: client initialized → tool known from `tools/list`
@@ -112,7 +131,10 @@ unapproved, unknown, or schema-invalid call sends nothing.
 would run unattended). Precedence: `deny` list wins over
 everything, then `deny_all`, then `require` (always ask, even under
 `allow_all`), then the mode; `allow` exempts tools from asking
-under `require_approval`. Unknown modes deny.
+under `require_approval`. Unknown modes deny. Name lists are capped
+at 10000 valid tool names and scoped rules at 256 with capped
+pointer/prefix/host/digest fields (`validate_policy` refuses,
+`decide` denies oversized policies even without validation).
 
 When approval is required, your approver closure receives an
 `ApprovalRequest { tool_name, description, arguments_json,
@@ -145,15 +167,9 @@ let client = bloodstack_ai.Client.with_pins(config, pins)
 client.list_tools(transport)  // Err on added/removed/changed schemas
 ```
 
-A `SchemaPin` digest is a domain-separated SHA-256 binding the pin
-name to the schema's canonical JSON (keys sorted, minimal escapes,
-no whitespace; number lexemes preserved, so `1` and `1.0` pin
-differently). Renaming a stored pin does not verify; legacy pins
-whose digest covered the canonical text alone must be re-pinned
-after human review. `json_canonical_checked` refuses constructed
-invalid/non-finite numbers for wire/pin/digest use, and
-`build_request`/`build_notification` return `""` for such params
-instead of emitting injectable text. `verify_pins(pins, current)`
+A `SchemaPin` is the SHA-256 of the schema's canonical JSON (keys
+sorted, minimal escapes, no whitespace; number lexemes preserved,
+so `1` and `1.0` pin differently). `verify_pins(pins, current)`
 reports `added` / `removed` / `changed` names, and a pin whose
 stored text no longer hashes to its digest is refused as corrupt.
 When pins are enforced and a list mismatches, the whole list is
@@ -174,8 +190,57 @@ misplaced parts (tool results outside tool turns, blank ids,
 non-object arguments) before a provider rejects them opaquely.
 `messages_to_json` / `messages_from_json` round-trip this package's
 own neutral JSON shape (role + typed parts); it is not any
-provider's wire format. `Usage { input_tokens, output_tokens }`
+provider's wire format. Conversations are capped at 1000 messages,
+256 parts per message, 256 KiB per text part, 256-byte tool-call
+ids, 8 KiB https image URLs (data URIs keep their 5 MiB cap), and
+8 MiB per message/conversation; oversized input fails validation,
+import, and serialization closed. `Usage { input_tokens, output_tokens }`
 adds up token accounting across calls.
+
+## Provider client and streaming
+
+`ProviderClient` speaks the OpenAI-compatible chat-completions wire
+format over a caller-supplied transport closure. The closure receives
+one canonical JSON envelope (`{"body":...,"method":"POST","url":...}`)
+and returns the response body; it owns the socket, TLS, deadline, and
+the `Authorization` header — API keys never enter this package, so
+they cannot leak into envelopes, audit records, or mock recordings.
+`ProviderConfig.base_url` must be https on a public host without
+userinfo/query/fragment, or http loopback with the explicit
+`allow_http_loopback` opt-in for a local mock/dev server.
+
+```blood
+let provider = bloodstack_ai.ProviderClient.new(
+    bloodstack_ai.ProviderConfig {
+        base_url: "https://api.example.com/v1",
+        model: "test-model-1",
+    })?
+let mock = bloodstack_ai.MockProvider.new(response_json, sse_body)
+let reply = provider.chat(
+    { envelope => mock.handle(envelope) },
+    bloodstack_ai.ChatRequest {
+        messages: [bloodstack_ai.user_message("hello")],
+    })?
+let streamed = provider.chat_stream(
+    { envelope => mock.handle(envelope) },
+    bloodstack_ai.ChatRequest {
+        messages: [bloodstack_ai.user_message("hello")],
+    },
+    { event => true })?   // return false to cancel
+```
+
+`chat` parses the response fail-closed: provider error objects,
+unknown finish reasons, duplicate/malformed tool calls, non-object
+tool arguments, and oversized bodies are errors; assistant text
+carries provenance `provider-untrusted` and any tool calls in it
+still need the MCP approval gate. `chat_stream` aggregates an SSE
+body (text deltas, split tool-call argument deltas, finish reason,
+usage) and refuses truncated streams: no `[DONE]`, data after
+`[DONE]`, unknown SSE fields, provider error chunks, and conflicting
+tool-call identities are all errors, never partial successes. A
+transport that receives bytes incrementally should feed them to the
+public `SseParser.feed` as they arrive (any split point works; a
+failed parser stays poisoned) and call `SseParser.finish` at EOF.
 
 ## Eval harness
 
@@ -220,7 +285,9 @@ recursing without bound. `sha256_hex` is the digest helper.
 first needle found in the request wins, every request is recorded
 in `mock.requests`, and `mock.fail_with` makes every send fail.
 That is how this package's own tests assert that a denied call sent
-nothing.
+nothing. Routes (1000), needles (1024 bytes, never empty),
+responses/requests (1 MiB), and the recorded log (10000) are
+capped; oversized input is refused, not recorded or scanned.
 
 
 ## Security model (AI/MCP boundary)
@@ -241,7 +308,9 @@ nothing.
 - **Scoped pre-approval**: `policy_scoped_allow([scoped_allow_path(
   "read_file", "/path", "/data/"), scoped_allow_host(...)])`
   constrains arguments by JSON pointer, path prefix (traversal
-  refused), host, byte cap, and optional descriptor-digest binding;
+  refused), host (https, default port, no userinfo -- anything
+  else downgrades to fresh approval), byte cap, and optional
+  descriptor-digest binding;
   policies also carry `expires_at_ms` and `max_calls` (enforced via
   `call_tool_at` with a clock + nonce; nonce replay is refused).
   Remembered `(policy, tool)` usage entries are capped
@@ -270,7 +339,12 @@ nothing.
   percent-encoded, so no field can forge or re-form a delimiter
   marker against the header's own closing `>>>`. Content items, `isError`, and `structuredContent`
   (validated against `outputSchema`) are parsed strictly
-  fail-closed, with text/item caps. A transport failure or deadline
+  fail-closed, with text/item caps: embedded `resource` cannot
+  bypass the `resource_link` public-https rule, mime types are
+  single tokens (no `image/svg+xml`), base64 is canonical, and
+  display fields are capped and control/bidi-free. A response
+  carrying `method`/`params` (server-request hybrid) or a batch
+  array never satisfies a pending id. A transport failure or deadline
   overrun on `tools/call` is *outcome unknown*: retries block until
   `acknowledge_outcome_unknown()`. Each call carries an
   idempotency key in `_meta`. `notify_tools_list_changed()` blocks
@@ -287,13 +361,17 @@ nothing.
   user data. `messages_from_json_trusted` preserves roles and
   validates whole-conversation integrity (system only at start,
   unique call ids, no orphan/duplicate results). Image URLs must be
-  https on a public host or a capped `data:image/...;base64` URI;
+  https on a public host (same strict URI judgement as
+  `resource_link`, path controls included) or a capped
+  `data:image/...;base64` URI; untrusted imports lose their
+  speaker `name`, and tool-call ids carry no controls;
   serialization fails hard on corrupt tool-call arguments.
 
 ## Limits
 
-- No built-in transport, provider client, or streaming: you supply
-  the send/receive closure and any model calls. The transport must
+- No built-in network transport: you supply the send/receive
+  closure (MCP JSON-RPC text, or the provider envelope above) and
+  own sockets, TLS, auth headers, and retries. The transport must
   bound its own allocation, deadline, and cancellation (a
   synchronous closure cannot be preempted from inside); the client
   enforces `max_response_bytes` before parsing and
@@ -302,16 +380,22 @@ nothing.
   your transport (call `notify_tools_list_changed()` for
   `tools/list_changed`); the client expects exactly the matching
   response back.
-- SSRF host checks are lexical/canonical-binary only: this package
-  does no DNS resolution, so a public name that resolves (or
-  rebinds) to a private address, and symlinks under a scoped path
-  prefix, remain the fetching/opening caller's responsibility to
-  pin and check at use time.
-- MCP surface is `initialize`, `ping`, `tools/list`, `tools/call`.
-  Resources, prompts, sampling, and elicitation are not implemented.
+- MCP surface is `initialize`, `ping`, `tools/list`, `tools/call`,
+  `resources/list`, `resources/templates/list`, `resources/read`,
+  `prompts/list`, and `prompts/get`. Sampling and elicitation are
+  not implemented: they are server-initiated requests, which stay
+  with the caller transport. Resource subscriptions and prompt
+  completion are likewise not implemented.
 - Schema validation is the documented subset above and fails closed
   outside it; resolve `$ref`s before handing schemas to this
   package.
+- No fetcher: a `resource_link`/image URI is judged as a string
+  (public https, no internal namespace or embedded private
+  address). Whoever fetches it must run every hop through
+  `fetcher_hop_ok` / `valid_redirect_hop` with the addresses
+  actually resolved, then connect to a validated address
+  (original host as SNI/Host) without re-resolving -- that is
+  the DNS-rebinding/redirect contract.
 - Tool result text extraction covers `text` content parts; known
   non-text parts (`image`, `audio`, `resource_link`, `resource`) are
   shape-checked and preserved in `content_json` / `raw_json`;
@@ -320,9 +404,9 @@ nothing.
 ## Tests
 
 ```bash
-blood test --release   # 91 tests: unit, 16 seeded fuzz properties, regressions
+blood test --release   # 137 tests: unit, 16 seeded fuzz properties, regressions
 blood test --release -k fuzz --seeds 0:512   # wider fuzz seed sweep
 cd examples && blood run    # demo: mock server, pinned tool, approved call, eval
 ```
 
-Tested with Blood toolchain 0.0.28. MIT licensed; see `LICENSE`.
+Tested with Blood toolchain 0.0.29. MIT licensed; see `LICENSE`.

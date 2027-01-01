@@ -1,0 +1,935 @@
+namespace bloodstack_ai
+
+// MCP resources and prompts client surface:
+// resources/list, resources/templates/list, resources/read,
+// prompts/list, prompts/get.
+//
+// Same posture as tools: initialized first, the server must have
+// advertised the capability in initialize (a server that did not
+// declare resources/prompts is refused before the transport is
+// touched), cursor pagination is capped and cycle-checked,
+// duplicates refuse the whole list, and everything the server
+// returns is untrusted data with provenance -- resource text and
+// prompt messages are wrapped in UntrustedText and must be
+// delimited before they enter model context. A prompt is never a
+// system instruction just because a server calls it one: prompt
+// messages keep only user/assistant roles, and get_prompt requires
+// the prompt to have been listed first (like tools), with required
+// arguments present, unknown arguments refused, and string values
+// only. Sampling and elicitation remain unimplemented: they are
+// server-initiated requests, which this client core deliberately
+// leaves to the caller's transport (see README limits).
+
+pub struct Resource {
+    uri: str = "",
+    name: str = "",
+    description: str = "",
+    mime_type: str = "",
+    // Canonical JSON of the entire advertised descriptor.
+    raw_canonical: str = "",
+}
+
+pub struct ResourceTemplate {
+    uri_template: str = "",
+    name: str = "",
+    description: str = "",
+    mime_type: str = "",
+    raw_canonical: str = "",
+}
+
+pub struct ResourceContent {
+    uri: str = "",
+    mime_type: str = "",
+    // Text contents, "" when this entry is a blob. UNTRUSTED.
+    text: str = "",
+    text_untrusted: UntrustedText = UntrustedText {},
+    // Canonical base64 blob contents, "" when this entry is text.
+    blob: str = "",
+}
+
+pub struct ResourceReadResult {
+    contents: Vec<ResourceContent> = [],
+    raw_json: str = "{}",
+}
+
+pub struct PromptArgument {
+    name: str = "",
+    description: str = "",
+    required: bool = false,
+}
+
+pub struct Prompt {
+    name: str = "",
+    description: str = "",
+    arguments: Vec<PromptArgument> = [],
+    raw_canonical: str = "",
+}
+
+pub struct PromptMessage {
+    // "user" or "assistant" only; anything else refuses the result.
+    role: str = "",
+    // Text content, "" for non-text content. UNTRUSTED.
+    text: str = "",
+    text_untrusted: UntrustedText = UntrustedText {},
+    // Canonical JSON of the content object, always preserved.
+    content_json: str = "{}",
+}
+
+pub struct PromptResult {
+    description: str = "",
+    messages: Vec<PromptMessage> = [],
+    raw_json: str = "{}",
+}
+
+fn Client.require_capability(c: Client, capability: str) -> Result<(), str> {
+    match c.require_initialized() {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let caps = match json_parse(c.server.capabilities_json) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("server capabilities are not valid json"),
+    }
+    let node = caps.get(capability)
+    if node is .None {
+        return .Err("server did not advertise the ${capability} capability")
+    }
+    if !((node ?? Json.Null) is .Obj(_)) {
+        return .Err("server ${capability} capability must be an object")
+    }
+    .Ok(())
+}
+
+pub fn Client.notify_resources_list_changed(mut c: Client) {
+    c.resources_stale = true
+    c.record_audit("resources_list_changed", "", "",
+        "reads blocked until re-list", 0)
+}
+
+pub fn Client.notify_prompts_list_changed(mut c: Client) {
+    c.prompts_stale = true
+    c.record_audit("prompts_list_changed", "", "",
+        "prompt gets blocked until re-list", 0)
+}
+
+// A resource URI is an identifier handed back to the same server,
+// never fetched by this package. Judge it as a string anyway:
+// scheme-shaped, no controls/space/backslash, no credentials in an
+// authority, and https URIs must pass the strict public-host
+// judgement (a server must not mint a fetchable-looking private
+// https URI through resources/list either). Script/data schemes
+// refuse outright.
+fn valid_mcp_resource_uri(uri: str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_RESOURCE_URI_BYTES {
+        return false
+    }
+    if !url_has_no_controls(uri) || uri.contains("\\") {
+        return false
+    }
+    let colon = uri.len()
+    let i: u64 = 0
+    loop {
+        if i >= uri.len() { break }
+        if uri.byte(i) == 58 { colon = i; break }
+        i = i + 1
+    }
+    if colon == 0 || colon >= uri.len() - 1 { return false }
+    let scheme = lower_ascii(uri[0..colon].clone())
+    if scheme == "javascript" || scheme == "data"
+        || scheme == "vbscript" || scheme == "blob" {
+        return false
+    }
+    let j: u64 = 0
+    loop {
+        if j >= scheme.len() { break }
+        let b = scheme.byte(j)
+        let ok = if j == 0 {
+            b >= 97 && b <= 122
+        } else {
+            (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                || b == 43 || b == 45 || b == 46
+        }
+        if !ok { return false }
+        j = j + 1
+    }
+    if scheme == "https" {
+        return valid_resource_uri(uri)
+    }
+    if scheme == "http" {
+        // Plain http resource URIs name a fetchable cleartext
+        // destination; refuse rather than hand one out.
+        return false
+    }
+    // Authority userinfo (scheme://user:pass@host/...) smuggles
+    // credentials into logs and prompts; refuse it for every
+    // scheme, not just https.
+    let rest = uri[colon + 1..uri.len()].clone()
+    if rest.starts_with("//") {
+        let authority_end = rest.len()
+        let k: u64 = 2
+        loop {
+            if k >= rest.len() { break }
+            let b = rest.byte(k)
+            if b == 47 || b == 63 || b == 35 {
+                authority_end = k
+                break
+            }
+            k = k + 1
+        }
+        if rest[2..authority_end].contains("@") { return false }
+    }
+    true
+}
+
+fn valid_uri_template(template: str) -> bool {
+    if template.is_empty() || template.len() > MAX_RESOURCE_URI_BYTES {
+        return false
+    }
+    if !url_has_no_controls(template) || template.contains("\\") {
+        return false
+    }
+    let depth: u64 = 0
+    let variables: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= template.len() { break }
+        let b = template.byte(i)
+        if b == 123 {
+            if depth > 0 { return false }
+            depth = 1
+            variables = variables + 1
+        } else if b == 125 {
+            if depth == 0 { return false }
+            depth = 0
+        }
+        i = i + 1
+    }
+    if depth != 0 || variables == 0 || variables > 64 {
+        return false
+    }
+    // The static prefix before the first variable must itself look
+    // like a resource URI prefix with a scheme.
+    let brace_at = template.len()
+    let k: u64 = 0
+    loop {
+        if k >= template.len() { break }
+        if template.byte(k) == 123 { brace_at = k; break }
+        k = k + 1
+    }
+    let prefix = template[0..brace_at].clone()
+    prefix.contains("://") || prefix.contains(":")
+}
+
+fn optional_capped_string(
+    node: Json,
+    field: str,
+    max_bytes: u64,
+    what: str,
+) -> Result<str, str> {
+    let value_node = node.get(field)
+    if value_node is .None { return .Ok("") }
+    let value = (value_node ?? Json.Null).as_str()
+    if value is .None {
+        return .Err("${what} ${field} must be a string")
+    }
+    if (value ?? "").len() > max_bytes {
+        return .Err("${what} ${field} exceeds ${max_bytes} bytes")
+    }
+    .Ok(value ?? "")
+}
+
+fn parse_resource(node: Json) -> Result<Resource, str> {
+    if !(node is .Obj(_)) {
+        return .Err("advertised resource must be an object")
+    }
+    let uri = match optional_capped_string(
+        node, "uri", MAX_RESOURCE_URI_BYTES, "resource") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !valid_mcp_resource_uri(uri) {
+        return .Err("advertised resource uri is invalid: ${escape_for_display(uri)}")
+    }
+    let name = match optional_capped_string(node, "name", 1024, "resource") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if name.is_empty() {
+        return .Err("advertised resource has no name")
+    }
+    let description = match optional_capped_string(
+        node, "description", 8192, "resource") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let mime_type = match optional_capped_string(
+        node, "mimeType", 256, "resource") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !mime_type.is_empty() && !valid_mime_type(mime_type, "") {
+        return .Err("advertised resource mimeType is invalid")
+    }
+    .Ok(Resource {
+        uri,
+        name: escape_for_display(name),
+        description: escape_for_display(description),
+        mime_type,
+        raw_canonical: json_canonical(node),
+    })
+}
+
+fn parse_resource_template(node: Json) -> Result<ResourceTemplate, str> {
+    if !(node is .Obj(_)) {
+        return .Err("advertised resource template must be an object")
+    }
+    let uri_template = match optional_capped_string(
+        node, "uriTemplate", MAX_RESOURCE_URI_BYTES, "resource template") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !valid_uri_template(uri_template) {
+        return .Err("advertised resource uriTemplate is invalid")
+    }
+    let name = match optional_capped_string(
+        node, "name", 1024, "resource template") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if name.is_empty() {
+        return .Err("advertised resource template has no name")
+    }
+    let description = match optional_capped_string(
+        node, "description", 8192, "resource template") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let mime_type = match optional_capped_string(
+        node, "mimeType", 256, "resource template") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !mime_type.is_empty() && !valid_mime_type(mime_type, "") {
+        return .Err("advertised resource template mimeType is invalid")
+    }
+    .Ok(ResourceTemplate {
+        uri_template,
+        name: escape_for_display(name),
+        description: escape_for_display(description),
+        mime_type,
+        raw_canonical: json_canonical(node),
+    })
+}
+
+pub fn Client.list_resources(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+) -> Result<Vec<Resource>, str> {
+    match c.require_capability("resources") {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let collected = Vec.new<Resource>()
+    let seen_uris = std.Set.new<str>()
+    let cursor = ""
+    let seen_cursors = Vec.new<str>()
+    let pages: u64 = 0
+    loop {
+        if pages >= c.config.max_pages {
+            return .Err("resources/list exceeded ${c.config.max_pages} pages")
+        }
+        pages = pages + 1
+        let params = if cursor.is_empty() {
+            json_obj([])
+        } else {
+            json_obj([("cursor", json_str(cursor))])
+        }
+        let result = match c.request(transport, "resources/list", params) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let resources_node = result.get("resources")
+        if resources_node is .None {
+            return .Err("resources/list result has no resources array")
+        }
+        match resources_node ?? Json.Null {
+            .Arr(items) => {
+                for item in items {
+                    let resource = match parse_resource(item) {
+                        .Ok(r) => r,
+                        .Err(m) => return .Err(m),
+                    }
+                    if seen_uris.contains(resource.uri) {
+                        return .Err("server advertised duplicate resource uri")
+                    }
+                    seen_uris.insert(resource.uri.clone())
+                    collected.push(resource)
+                    if collected.len() > c.config.max_resources {
+                        return .Err("resources/list exceeded ${c.config.max_resources} resources")
+                    }
+                }
+            },
+            _ => return .Err("resources/list resources must be an array"),
+        }
+        let next = match next_cursor(result, "resources/list") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if next.is_empty() { break }
+        if next == cursor || seen_cursors.contains(next) {
+            return .Err("resources/list cursor cycle detected")
+        }
+        seen_cursors.push(next.clone())
+        cursor = next
+    }
+    c.resources = collected.clone()
+    c.resources_listed = true
+    c.resources_stale = false
+    .Ok(collected)
+}
+
+pub fn Client.list_resource_templates(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+) -> Result<Vec<ResourceTemplate>, str> {
+    match c.require_capability("resources") {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let collected = Vec.new<ResourceTemplate>()
+    let seen_templates = std.Set.new<str>()
+    let cursor = ""
+    let seen_cursors = Vec.new<str>()
+    let pages: u64 = 0
+    loop {
+        if pages >= c.config.max_pages {
+            return .Err("resources/templates/list exceeded ${c.config.max_pages} pages")
+        }
+        pages = pages + 1
+        let params = if cursor.is_empty() {
+            json_obj([])
+        } else {
+            json_obj([("cursor", json_str(cursor))])
+        }
+        let result = match c.request(
+            transport, "resources/templates/list", params) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let templates_node = result.get("resourceTemplates")
+        if templates_node is .None {
+            return .Err("resources/templates/list result has no resourceTemplates array")
+        }
+        match templates_node ?? Json.Null {
+            .Arr(items) => {
+                for item in items {
+                    let template = match parse_resource_template(item) {
+                        .Ok(r) => r,
+                        .Err(m) => return .Err(m),
+                    }
+                    if seen_templates.contains(template.uri_template) {
+                        return .Err("server advertised duplicate resource template")
+                    }
+                    seen_templates.insert(template.uri_template.clone())
+                    collected.push(template)
+                    if collected.len() > c.config.max_resources {
+                        return .Err("resources/templates/list exceeded ${c.config.max_resources} templates")
+                    }
+                }
+            },
+            _ => return .Err("resources/templates/list resourceTemplates must be an array"),
+        }
+        let next = match next_cursor(result, "resources/templates/list") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if next.is_empty() { break }
+        if next == cursor || seen_cursors.contains(next) {
+            return .Err("resources/templates/list cursor cycle detected")
+        }
+        seen_cursors.push(next.clone())
+        cursor = next
+    }
+    .Ok(collected)
+}
+
+fn next_cursor(result: Json, method: str) -> Result<str, str> {
+    let next_node = result.get("nextCursor")
+    if next_node is .None { return .Ok("") }
+    let next_value = (next_node ?? Json.Null).as_str()
+    if next_value is .None {
+        return .Err("${method} nextCursor must be a string")
+    }
+    let next = next_value ?? ""
+    if next.len() > 8192 {
+        return .Err("${method} nextCursor exceeds 8192 bytes")
+    }
+    .Ok(next)
+}
+
+pub fn Client.read_resource(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+    uri: str,
+) -> Result<ResourceReadResult, str> {
+    match c.require_capability("resources") {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    if c.resources_stale {
+        return .Err("resources/list changed; re-list before reading")
+    }
+    if !valid_mcp_resource_uri(uri) {
+        return .Err("resource uri is invalid: ${escape_for_display(uri)}")
+    }
+    if c.audit.len() >= c.config.max_audit_records {
+        return .Err("audit log is full; refusing unaudited resource read")
+    }
+    let digest = sha256_hex("bloodstack-resource-read-v1\u{0}${uri}")
+    let result = match c.request(transport, "resources/read",
+        json_obj([("uri", json_str(uri))])) {
+        .Ok(v) => v,
+        .Err(m) => {
+            c.record_audit("resource_read_failed", "", digest,
+                safe_error_text(m), 0)
+            return .Err(m)
+        },
+    }
+    let contents_node = result.get("contents")
+    if contents_node is .None {
+        c.record_audit("resource_read_failed", "", digest,
+            "missing contents", 0)
+        return .Err("resources/read result has no contents array")
+    }
+    let contents = Vec.new<ResourceContent>()
+    let text_bytes: u64 = 0
+    match contents_node ?? Json.Null {
+        .Arr(items) => {
+            if items.is_empty() || items.len() > 100 {
+                return .Err("resources/read contents must hold 1..=100 entries")
+            }
+            for item in items {
+                if !(item is .Obj(_)) {
+                    return .Err("resource content must be an object")
+                }
+                let content_uri = match optional_capped_string(
+                    item, "uri", MAX_RESOURCE_URI_BYTES, "resource content") {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(m),
+                }
+                if content_uri != uri {
+                    return .Err("resource content uri does not match the requested uri")
+                }
+                let mime_type = match optional_capped_string(
+                    item, "mimeType", 256, "resource content") {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(m),
+                }
+                if !mime_type.is_empty() && !valid_mime_type(mime_type, "") {
+                    return .Err("resource content mimeType is invalid")
+                }
+                let text_node = item.get("text")
+                let blob_node = item.get("blob")
+                if (text_node is .Some(_)) == (blob_node is .Some(_)) {
+                    return .Err("resource content needs exactly one of text or blob")
+                }
+                let content = ResourceContent {
+                    uri: content_uri,
+                    mime_type,
+                }
+                if text_node is .Some(t) {
+                    if t.as_str() is .None {
+                        return .Err("resource content text must be a string")
+                    }
+                    let text = t.as_str() ?? ""
+                    text_bytes = text_bytes + text.len()
+                    if text_bytes > c.config.max_result_text_bytes {
+                        return .Err("resource text exceeds ${c.config.max_result_text_bytes} bytes")
+                    }
+                    content.text = text.clone()
+                    content.text_untrusted = UntrustedText {
+                        text,
+                        source: "mcp-resource",
+                        tool: uri.clone(),
+                        server_fingerprint: c.server.fingerprint.clone(),
+                    }
+                } else {
+                    let blob = (blob_node ?? Json.Null).as_str() ?? ""
+                    if (blob_node ?? Json.Null).as_str() is .None {
+                        return .Err("resource content blob must be a string")
+                    }
+                    if blob.len() > c.config.max_response_bytes
+                        || !valid_base64_strict(blob) {
+                        return .Err("resource content blob is not canonical base64 within cap")
+                    }
+                    content.blob = blob
+                }
+                contents.push(content)
+            }
+        },
+        _ => return .Err("resources/read contents must be an array"),
+    }
+    c.record_audit("resource_read", "", digest,
+        "${contents.len()} contents", 0)
+    .Ok(ResourceReadResult {
+        contents,
+        raw_json: json_canonical(result),
+    })
+}
+
+fn parse_prompt(node: Json) -> Result<Prompt, str> {
+    if !(node is .Obj(_)) {
+        return .Err("advertised prompt must be an object")
+    }
+    let name = match optional_capped_string(node, "name", 1024, "prompt") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !valid_tool_name(name) {
+        return .Err("advertised prompt name is invalid: ${escape_for_display(name)}")
+    }
+    let description = match optional_capped_string(
+        node, "description", 8192, "prompt") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let arguments = Vec.new<PromptArgument>()
+    let arguments_node = node.get("arguments")
+    if arguments_node is .Some(args) {
+        match args {
+            .Arr(items) => {
+                if items.len() > 256 {
+                    return .Err("advertised prompt has too many arguments")
+                }
+                let seen = std.Set.new<str>()
+                for item in items {
+                    if !(item is .Obj(_)) {
+                        return .Err("prompt argument must be an object")
+                    }
+                    let arg_name = match optional_capped_string(
+                        item, "name", 256, "prompt argument") {
+                        .Ok(v) => v,
+                        .Err(m) => return .Err(m),
+                    }
+                    if !valid_tool_name(arg_name) {
+                        return .Err("prompt argument name is invalid")
+                    }
+                    if seen.contains(arg_name) {
+                        return .Err("advertised prompt has duplicate argument: ${arg_name}")
+                    }
+                    seen.insert(arg_name.clone())
+                    let arg_description = match optional_capped_string(
+                        item, "description", 8192, "prompt argument") {
+                        .Ok(v) => v,
+                        .Err(m) => return .Err(m),
+                    }
+                    let required = false
+                    let required_node = item.get("required")
+                    if required_node is .Some(r) {
+                        let parsed = r.as_bool()
+                        if parsed is .None {
+                            return .Err("prompt argument required must be a boolean")
+                        }
+                        required = parsed ?? false
+                    }
+                    arguments.push(PromptArgument {
+                        name: arg_name,
+                        description: escape_for_display(arg_description),
+                        required,
+                    })
+                }
+            },
+            _ => return .Err("prompt arguments must be an array"),
+        }
+    }
+    .Ok(Prompt {
+        name,
+        description: escape_for_display(description),
+        arguments,
+        raw_canonical: json_canonical(node),
+    })
+}
+
+pub fn Client.list_prompts(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+) -> Result<Vec<Prompt>, str> {
+    match c.require_capability("prompts") {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let collected = Vec.new<Prompt>()
+    let seen_names = std.Set.new<str>()
+    let cursor = ""
+    let seen_cursors = Vec.new<str>()
+    let pages: u64 = 0
+    loop {
+        if pages >= c.config.max_pages {
+            return .Err("prompts/list exceeded ${c.config.max_pages} pages")
+        }
+        pages = pages + 1
+        let params = if cursor.is_empty() {
+            json_obj([])
+        } else {
+            json_obj([("cursor", json_str(cursor))])
+        }
+        let result = match c.request(transport, "prompts/list", params) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let prompts_node = result.get("prompts")
+        if prompts_node is .None {
+            return .Err("prompts/list result has no prompts array")
+        }
+        match prompts_node ?? Json.Null {
+            .Arr(items) => {
+                for item in items {
+                    let prompt = match parse_prompt(item) {
+                        .Ok(p) => p,
+                        .Err(m) => return .Err(m),
+                    }
+                    if seen_names.contains(prompt.name) {
+                        return .Err("server advertised duplicate prompt: ${prompt.name}")
+                    }
+                    seen_names.insert(prompt.name.clone())
+                    collected.push(prompt)
+                    if collected.len() > c.config.max_prompts {
+                        return .Err("prompts/list exceeded ${c.config.max_prompts} prompts")
+                    }
+                }
+            },
+            _ => return .Err("prompts/list prompts must be an array"),
+        }
+        let next = match next_cursor(result, "prompts/list") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if next.is_empty() { break }
+        if next == cursor || seen_cursors.contains(next) {
+            return .Err("prompts/list cursor cycle detected")
+        }
+        seen_cursors.push(next.clone())
+        cursor = next
+    }
+    c.prompts = collected.clone()
+    c.prompts_listed = true
+    c.prompts_stale = false
+    .Ok(collected)
+}
+
+pub fn Client.find_prompt(c: Client, name: str) -> Option<Prompt> {
+    for prompt in c.prompts {
+        if prompt.name == name { return .Some(prompt.clone()) }
+    }
+    .None
+}
+
+fn parse_prompt_message(
+    c: Client,
+    prompt_name: str,
+    node: Json,
+    mut text_bytes: u64,
+) -> Result<(PromptMessage, u64), str> {
+    if !(node is .Obj(_)) {
+        return .Err("prompt message must be an object")
+    }
+    let role_node = node.get("role")
+    let role = if role_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    if !(role == "user" || role == "assistant") {
+        return .Err("prompt message role must be user or assistant: ${escape_for_display(role)}")
+    }
+    let content_node = node.get("content")
+    if content_node is .None
+        || !((content_node ?? Json.Null) is .Obj(_)) {
+        return .Err("prompt message needs a content object")
+    }
+    let content = content_node ?? Json.Null
+    let kind_node = content.get("type")
+    let kind = if kind_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    let message = PromptMessage {
+        role,
+        content_json: json_canonical(content),
+    }
+    if kind == "text" {
+        let text_node = content.get("text")
+        if text_node is .None
+            || (text_node ?? Json.Null).as_str() is .None {
+            return .Err("prompt text content needs string text")
+        }
+        let text = (text_node ?? Json.Null).as_str() ?? ""
+        text_bytes = text_bytes + text.len()
+        if text_bytes > c.config.max_result_text_bytes {
+            return .Err("prompt text exceeds ${c.config.max_result_text_bytes} bytes")
+        }
+        message.text = text.clone()
+        message.text_untrusted = UntrustedText {
+            text,
+            source: "mcp-prompt",
+            tool: prompt_name.clone(),
+            server_fingerprint: c.server.fingerprint.clone(),
+        }
+    } else if kind == "image" || kind == "audio" {
+        let data_node = content.get("data")
+        let mime_node = content.get("mimeType")
+        let data = if data_node is .Some(n) { n.as_str() ?? "" } else { "" }
+        let mime = if mime_node is .Some(n) { n.as_str() ?? "" } else { "" }
+        if !valid_base64_strict(data) || !valid_mime_type(mime, kind) {
+            return .Err("prompt ${kind} content needs canonical base64 data and ${kind}/* mimeType")
+        }
+    } else if kind == "resource_link" {
+        let uri_node = content.get("uri")
+        let uri = if uri_node is .Some(n) { n.as_str() ?? "" } else { "" }
+        if !valid_resource_uri(uri) {
+            return .Err("prompt resource_link needs a public https uri")
+        }
+    } else if kind == "resource" {
+        let resource_node = content.get("resource")
+        if resource_node is .None
+            || !((resource_node ?? Json.Null) is .Obj(_)) {
+            return .Err("prompt resource content needs a resource object")
+        }
+        let resource = resource_node ?? Json.Null
+        let uri_node = resource.get("uri")
+        let uri = if uri_node is .Some(n) { n.as_str() ?? "" } else { "" }
+        if !valid_mcp_resource_uri(uri) {
+            return .Err("prompt embedded resource uri is invalid")
+        }
+        let text_node = resource.get("text")
+        let blob_node = resource.get("blob")
+        if (text_node is .Some(_)) == (blob_node is .Some(_)) {
+            return .Err("prompt embedded resource needs exactly one of text or blob")
+        }
+        if text_node is .Some(t) {
+            if t.as_str() is .None {
+                return .Err("prompt embedded resource text must be a string")
+            }
+            let text = t.as_str() ?? ""
+            text_bytes = text_bytes + text.len()
+            if text_bytes > c.config.max_result_text_bytes {
+                return .Err("prompt text exceeds ${c.config.max_result_text_bytes} bytes")
+            }
+            message.text = text.clone()
+            message.text_untrusted = UntrustedText {
+                text,
+                source: "mcp-prompt-resource",
+                tool: prompt_name.clone(),
+                server_fingerprint: c.server.fingerprint.clone(),
+            }
+        } else {
+            let blob = (blob_node ?? Json.Null).as_str() ?? ""
+            if !valid_base64_strict(blob) {
+                return .Err("prompt embedded resource blob is not canonical base64")
+            }
+        }
+    } else {
+        return .Err("unknown prompt content type: ${escape_for_display(kind)}")
+    }
+    .Ok((message, text_bytes))
+}
+
+pub fn Client.get_prompt(
+    mut c: Client,
+    transport: (str) -> Result<str, str>,
+    name: str,
+    arguments_json: str,
+) -> Result<PromptResult, str> {
+    match c.require_capability("prompts") {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    if c.prompts_stale {
+        return .Err("prompts/list changed; re-list before getting a prompt")
+    }
+    if !c.prompts_listed {
+        return .Err("list prompts before getting one")
+    }
+    let prompt = match c.find_prompt(name) {
+        .Some(p) => p,
+        .None => return .Err("prompt was not advertised in prompts/list: ${escape_for_display(name)}"),
+    }
+    let arguments = match json_parse(arguments_json) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("prompt arguments are not valid json: ${m}"),
+    }
+    if !(arguments is .Obj(_)) {
+        return .Err("prompt arguments must be a json object")
+    }
+    let declared = std.Set.new<str>()
+    for argument in prompt.arguments {
+        declared.insert(argument.name.clone())
+        let value = arguments.get(argument.name)
+        if argument.required && value is .None {
+            return .Err("prompt ${name} requires argument: ${argument.name}")
+        }
+        if value is .Some(v) {
+            if v.as_str() is .None {
+                return .Err("prompt argument ${argument.name} must be a string")
+            }
+            if (v.as_str() ?? "").len() > c.config.max_result_text_bytes {
+                return .Err("prompt argument ${argument.name} exceeds byte cap")
+            }
+        }
+    }
+    match arguments {
+        .Obj(pairs) => {
+            for pair in pairs {
+                if !declared.contains(pair.0) {
+                    return .Err("prompt ${name} has no argument: ${escape_for_display(pair.0)}")
+                }
+            }
+        },
+        _ => {},
+    }
+    if c.audit.len() >= c.config.max_audit_records {
+        return .Err("audit log is full; refusing unaudited prompt get")
+    }
+    let canonical_args = json_canonical(arguments)
+    let digest = sha256_hex(
+        "bloodstack-prompt-get-v1\u{0}${name}\u{0}${canonical_args}")
+    let result = match c.request(transport, "prompts/get", json_obj([
+        ("name", json_str(name)),
+        ("arguments", arguments),
+    ])) {
+        .Ok(v) => v,
+        .Err(m) => {
+            c.record_audit("prompt_get_failed", name, digest,
+                safe_error_text(m), 0)
+            return .Err(m)
+        },
+    }
+    let description = match optional_capped_string(
+        result, "description", 8192, "prompt result") {
+        .Ok(v) => escape_for_display(v),
+        .Err(m) => return .Err(m),
+    }
+    let messages_node = result.get("messages")
+    if messages_node is .None {
+        return .Err("prompts/get result has no messages array")
+    }
+    let messages = Vec.new<PromptMessage>()
+    let text_bytes: u64 = 0
+    match messages_node ?? Json.Null {
+        .Arr(items) => {
+            if items.is_empty() || items.len() > 1000 {
+                return .Err("prompts/get messages must hold 1..=1000 entries")
+            }
+            for item in items {
+                let parsed = match parse_prompt_message(
+                    c, name, item, mut text_bytes) {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(m),
+                }
+                text_bytes = parsed.1
+                messages.push(parsed.0)
+            }
+        },
+        _ => return .Err("prompts/get messages must be an array"),
+    }
+    c.record_audit("prompt_get", name, digest,
+        "${messages.len()} messages", 0)
+    .Ok(PromptResult {
+        description,
+        messages,
+        raw_json: json_canonical(result),
+    })
+}

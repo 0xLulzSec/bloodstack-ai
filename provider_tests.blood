@@ -1,0 +1,354 @@
+namespace bloodstack_ai
+
+// Provider client + streaming tests against MockProvider (local
+// mock transport, no network). Adversarial cases pair each refusal
+// with a positive edge so the client cannot pass by refusing all.
+
+fn provider_client() -> ProviderClient {
+    match ProviderClient.new(ProviderConfig {
+        base_url: "https://api.example.com/v1",
+        model: "test-model-1",
+    }) {
+        .Ok(c) => c,
+        .Err(m) => {
+            assert m.is_empty()
+            ProviderClient {}
+        },
+    }
+}
+
+fn provider_request() -> ChatRequest {
+    ChatRequest {
+        messages: [system_message("be brief"), user_message("hello")],
+    }
+}
+
+test "provider envelope is exact and key-free" {
+    let client = provider_client()
+    assert client.endpoint() == "https://api.example.com/v1/chat/completions"
+    let request = provider_request()
+    request.temperature_milli = .Some(700)
+    request.max_tokens = 128
+    let envelope = match client.build_envelope(request, false) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert envelope.contains("\"method\":\"POST\"")
+    assert envelope.contains("\"url\":\"https://api.example.com/v1/chat/completions\"")
+    assert envelope.contains("\"model\":\"test-model-1\"")
+    assert envelope.contains("\"temperature\":0.7")
+    assert envelope.contains("\"max_tokens\":128")
+    assert envelope.contains("\"stream\":false")
+    assert !envelope.contains("Authorization")
+    assert !envelope.contains("api_key")
+    // Streaming envelope asks for usage.
+    let streamed = match client.build_envelope(provider_request(), true) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert streamed.contains("\"stream\":true")
+    assert streamed.contains("\"include_usage\":true")
+}
+
+test "provider config refuses unsafe base urls and models" {
+    for bad_base in [
+        "http://api.example.com/v1",
+        "https://127.0.0.1/v1",
+        "https://[::1]/v1",
+        "https://user:pass@api.example.com/v1",
+        "https://api.example.com/v1?key=secret",
+        "https://api.example.com/v1#frag",
+        "https://localhost.evil.com/v1",
+        "ftp://api.example.com/v1",
+        "",
+    ] {
+        assert ProviderClient.new(ProviderConfig {
+            base_url: bad_base.clone(),
+            model: "m",
+        }) is .Err(_)
+    }
+    // Loopback http is refused by default, allowed only opted in
+    // for a local mock/dev server, and never for a public host.
+    assert ProviderClient.new(ProviderConfig {
+        base_url: "http://127.0.0.1:11434/v1",
+        model: "m",
+    }) is .Err(_)
+    assert ProviderClient.new(ProviderConfig {
+        base_url: "http://127.0.0.1:11434/v1",
+        model: "m",
+        allow_http_loopback: true,
+    }) is .Ok(_)
+    assert ProviderClient.new(ProviderConfig {
+        base_url: "http://api.example.com/v1",
+        model: "m",
+        allow_http_loopback: true,
+    }) is .Err(_)
+    assert ProviderClient.new(ProviderConfig {
+        base_url: "http://127.0.0.1:99999/v1",
+        model: "m",
+        allow_http_loopback: true,
+    }) is .Err(_)
+    for bad_model in ["", "has space", "evil\nmodel", "a/b c"] {
+        assert ProviderClient.new(ProviderConfig {
+            base_url: "https://api.example.com/v1",
+            model: bad_model.clone(),
+        }) is .Err(_)
+    }
+    assert ProviderClient.new(ProviderConfig {
+        base_url: "https://api.example.com/v1/",
+        model: "vendor/model:v2",
+        max_response_bytes: 0,
+    }) is .Err(_)
+}
+
+test "provider request validation sends nothing on refusal" {
+    let client = provider_client()
+    let mock = MockProvider.new("{}", "")
+    let empty = ChatRequest { messages: [] }
+    assert client.chat({ req => mock.handle(req) }, empty) is .Err(_)
+    let hot = provider_request()
+    hot.temperature_milli = .Some(2001)
+    assert client.chat({ req => mock.handle(req) }, hot) is .Err(_)
+    let choice = provider_request()
+    choice.tool_choice = "required"
+    assert client.chat({ req => mock.handle(req) }, choice) is .Err(_)
+    let bad_tools = provider_request()
+    bad_tools.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bad name\"}}]"
+    assert client.chat({ req => mock.handle(req) }, bad_tools) is .Err(_)
+    let orphan = ChatRequest {
+        messages: [
+            match tool_result_message("call-1", "42", false) {
+                .Ok(m) => m,
+                .Err(_) => user_message("x"),
+            },
+        ],
+    }
+    assert client.chat({ req => mock.handle(req) }, orphan) is .Err(_)
+    assert mock.requests.is_empty()
+}
+
+test "provider chat parses text usage and tool calls" {
+    let client = provider_client()
+    let mock = MockProvider.new(
+        "{\"id\":\"chatcmpl-1\",\"model\":\"test-model-1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3}}",
+        "")
+    let response = match client.chat(
+        { req => mock.handle(req) }, provider_request()) {
+        .Ok(r) => r,
+        .Err(m) => {
+            assert m.is_empty()
+            ChatResponse {}
+        },
+    }
+    assert response.message.text() == "hi there"
+    assert response.message.provenance == "provider-untrusted"
+    assert response.finish_reason == "stop"
+    assert response.usage_present
+    assert response.usage.input_tokens == 11
+    assert response.usage.output_tokens == 3
+    assert mock.requests.len() == 1
+
+    let tool_mock = MockProvider.new(
+        "{\"id\":\"chatcmpl-2\",\"model\":\"test-model-1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-9\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"b\\\":2,\\\"a\\\":40}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "")
+    let tool_response = match client.chat(
+        { req => tool_mock.handle(req) }, provider_request()) {
+        .Ok(r) => r,
+        .Err(m) => {
+            assert m.is_empty()
+            ChatResponse {}
+        },
+    }
+    assert tool_response.finish_reason == "tool_calls"
+    assert tool_response.message.tool_calls().len() == 1
+    match tool_response.message.tool_calls()[0] {
+        .ToolCall { id, name, arguments_json } => {
+            assert id == "call-9"
+            assert name == "add"
+            assert arguments_json == "{\"a\":40,\"b\":2}"
+        },
+        _ => assert false,
+    }
+}
+
+test "provider chat refuses malformed and hostile responses" {
+    let client = provider_client()
+    for bad in [
+        "not json",
+        "{}",
+        "{\"choices\":[]}",
+        "{\"choices\":[{\"index\":1,\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"system\",\"content\":\"x\"},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"surprise\"}]}",
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"[1]\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{}\"}},{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":1}}",
+        "{\"error\":{\"message\":\"boom\"}}",
+    ] {
+        let mock = MockProvider.new(bad, "")
+        assert client.chat(
+            { req => mock.handle(req) }, provider_request()) is .Err(_)
+    }
+    // Provider error text cannot inject terminal controls.
+    let evil = MockProvider.new(
+        "{\"error\":{\"message\":\"bad\\u001b[31m\\nforged\"}}", "")
+    let result = client.chat({ req => evil.handle(req) }, provider_request())
+    let message = match result { .Ok(_) => "", .Err(m) => m.clone() }
+    assert !message.contains("\u{1b}")
+    assert !message.contains("\n")
+    // Oversized response refuses before parsing.
+    let small = match ProviderClient.new(ProviderConfig {
+        base_url: "https://api.example.com/v1",
+        model: "m",
+        max_response_bytes: 16,
+    }) {
+        .Ok(c) => c,
+        .Err(_) => ProviderClient {},
+    }
+    let big = MockProvider.new(
+        "{\"choices\":[{\"message\":{\"content\":\"0123456789abcdef0123\"},\"finish_reason\":\"stop\"}]}",
+        "")
+    assert small.chat({ req => big.handle(req) }, provider_request()) is .Err(_)
+    // Transport failure is an error, never an empty success.
+    let failing = MockProvider.new("{}", "")
+    failing.fail_with = "connection refused"
+    assert client.chat(
+        { req => failing.handle(req) }, provider_request()) is .Err(_)
+}
+
+fn provider_sse() -> str {
+    std.text.join([
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+        ": heartbeat\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    ], "")
+}
+
+test "provider streaming aggregates text finish and usage" {
+    let client = provider_client()
+    let mock = MockProvider.new("", provider_sse())
+    let seen = Vec.new<str>()
+    let response = match client.chat_stream(
+        { req => mock.handle(req) },
+        provider_request(),
+        { event => seen.push(event.kind.clone()); true }) {
+        .Ok(r) => r,
+        .Err(m) => {
+            assert m.is_empty()
+            ChatResponse {}
+        },
+    }
+    assert response.message.text() == "Hello"
+    assert response.finish_reason == "stop"
+    assert response.usage_present
+    assert response.usage.total() == 7
+    assert seen.contains("text")
+    assert seen.contains("finish")
+    assert seen.contains("usage")
+    assert mock.requests.len() == 1
+    assert mock.requests[0].contains("\"stream\":true")
+}
+
+test "provider streaming aggregates split tool call deltas" {
+    let client = provider_client()
+    let sse = std.text.join(["data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":\"}}]},\"finish_reason\":null}]}\n\n", "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"40}\"}}]},\"finish_reason\":null}]}\n\n", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n", "data: [DONE]\n\n"], "")
+    let mock = MockProvider.new("", sse)
+    let response = match client.chat_stream(
+        { req => mock.handle(req) }, provider_request(),
+        { _event => true }) {
+        .Ok(r) => r,
+        .Err(m) => {
+            assert m.is_empty()
+            ChatResponse {}
+        },
+    }
+    assert response.finish_reason == "tool_calls"
+    match response.message.tool_calls()[0] {
+        .ToolCall { id, name, arguments_json } => {
+            assert id == "call-1"
+            assert name == "add"
+            assert arguments_json == "{\"a\":40}"
+        },
+        _ => assert false,
+    }
+}
+
+test "sse parser handles arbitrary chunk splits" {
+    let parser = SseParser.new(ProviderConfig {
+        base_url: "https://api.example.com/v1",
+        model: "m",
+    })
+    let body = provider_sse()
+    let texts = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= body.len() { break }
+        let end = i + 1
+        if end > body.len() { end = body.len() }
+        let events = match parser.feed(body[i..end].clone()) {
+            .Ok(v) => v,
+            .Err(m) => {
+                assert m.is_empty()
+                Vec.new<StreamEvent>()
+            },
+        }
+        for event in events {
+            if event.kind == "text" {
+                texts.push(event.text_delta.clone())
+            }
+        }
+        i = end
+    }
+    assert parser.finish() is .Ok(_)
+    assert std.text.join(texts, "") == "Hello"
+}
+
+test "provider streaming refuses truncated and hostile streams" {
+    let client = provider_client()
+    for bad_sse in [
+        // No [DONE]: truncated, never a partial success.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        // Data after [DONE].
+        "data: [DONE]\n\ndata: {\"choices\":[]}\n\n",
+        // Unknown SSE field.
+        "event: message\ndata: [DONE]\n\n",
+        // Provider error chunk.
+        "data: {\"error\":{\"message\":\"rate limited\"}}\n\ndata: [DONE]\n\n",
+        // Unknown finish reason.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"surprise\"}]}\n\ndata: [DONE]\n\n",
+        // Tool-call finish without any tool call.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        // Malformed JSON chunk.
+        "data: {oops}\n\ndata: [DONE]\n\n",
+        // No finish reason at all.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+    ] {
+        let mock = MockProvider.new("", bad_sse)
+        assert client.chat_stream(
+            { req => mock.handle(req) }, provider_request(),
+            { _event => true }) is .Err(_)
+    }
+    // Conflicting tool-call identity mid-stream refuses.
+    let conflict = std.text.join(["data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"add\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n", "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"function\":{}}]},\"finish_reason\":\"tool_calls\"}]}\n\n", "data: [DONE]\n\n"], "")
+    let conflict_mock = MockProvider.new("", conflict)
+    assert client.chat_stream(
+        { req => conflict_mock.handle(req) }, provider_request(),
+        { _event => true }) is .Err(_)
+    // Caller cancellation stops the stream with an error.
+    let cancel_mock = MockProvider.new("", provider_sse())
+    assert client.chat_stream(
+        { req => cancel_mock.handle(req) }, provider_request(),
+        { _event => false }) is .Err(_)
+    // A failed parser stays poisoned.
+    let parser = SseParser.new(ProviderConfig {
+        base_url: "https://api.example.com/v1",
+        model: "m",
+    })
+    assert parser.feed("event: x\n\n") is .Err(_)
+    assert parser.feed("data: [DONE]\n\n") is .Err(_)
+    assert parser.finish() is .Err(_)
+}

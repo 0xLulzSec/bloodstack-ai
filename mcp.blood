@@ -40,6 +40,8 @@ pub struct ClientConfig {
     // approval digest (e.g. "stdio:/usr/bin/srv" or an https URL).
     server_endpoint: str = "",
     max_tools: u64 = 10000,
+    max_resources: u64 = 10000,
+    max_prompts: u64 = 10000,
     max_pages: u64 = 100,
     // Response size cap enforced before parsing (the transport must
     // also bound its own allocation; see README limits).
@@ -121,6 +123,12 @@ pub struct Client {
     server: ServerInfo = ServerInfo {},
     tools: Vec<Tool> = [],
     tools_listed: bool = false,
+    resources: Vec<Resource> = [],
+    resources_listed: bool = false,
+    resources_stale: bool = false,
+    prompts: Vec<Prompt> = [],
+    prompts_listed: bool = false,
+    prompts_stale: bool = false,
     pins: Vec<SchemaPin> = [],
     enforce_pins: bool = false,
     descriptor_pins: Vec<DescriptorPin> = [],
@@ -150,7 +158,11 @@ pub struct Client {
 // A descriptor-pin mismatch over max_tools names or a joined
 // schema-error list previously stored ~1 MiB in a single record.
 fn capped_audit_field(text: str, max_bytes: u64) -> str {
-    capped_escape(text, max_bytes)
+    let safe = escape_for_display(text)
+    if safe.len() <= max_bytes { return safe }
+    let marker = "...[truncated]"
+    let keep = max_bytes - marker.len()
+    "${safe[0..std.text.floor_char_boundary(safe, keep)].clone()}${marker}"
 }
 
 fn Client.record_audit(mut c: Client, event: str, tool: str, digest: str, detail: str, now_ms: u64) {
@@ -361,6 +373,18 @@ pub fn scoped_allow_host(tool: str, pointer: str, host: str) -> ScopedAllow {
     ScopedAllow { tool: tool.clone(), pointer: pointer.clone(), host: host.clone() }
 }
 
+// Resource caps (API4): policy lists are scanned on every call,
+// sorted into the max_calls fingerprint, and scoped rules are
+// matched against every argument leaf, so their sizes and field
+// lengths are bounded in validate_policy before any of that work.
+// Oversized policies fail closed (validate_policy Err, decide Deny).
+pub const MAX_POLICY_NAMES: u64 = 10000
+pub const MAX_POLICY_SCOPED_RULES: u64 = 256
+pub const MAX_POLICY_POINTER_BYTES: u64 = 1024
+pub const MAX_POLICY_PREFIX_BYTES: u64 = 1024
+pub const MAX_POLICY_HOST_BYTES: u64 = 255
+pub const MAX_POLICY_DIGEST_BYTES: u64 = 128
+
 pub struct ApprovalPolicy {
     // "require_approval" (default), "allow_list", "deny_all", or
     // "allow_all". Unknown modes deny: the gate fails closed.
@@ -386,10 +410,39 @@ pub struct ApprovalPolicy {
 }
 
 pub fn policy_scoped_allow(rules: Vec<ScopedAllow>) -> ApprovalPolicy {
-    let names = Vec.new<str>()
+    // First-appearance dedup without the quadratic contains scan:
+    // sort (tool, index) pairs, keep each tool's earliest index,
+    // then restore original order. Oversized rule sets are left
+    // intact for validate_policy to refuse, never truncated here
+    // (dropping a rule would widen pre-approval).
+    let tagged = Vec.new<(str, u64)>()
+    let ti: u64 = 0
     for rule in rules {
-        if !names.contains(rule.tool) { names.push(rule.tool.clone()) }
+        tagged.push((rule.tool.clone(), ti))
+        ti = ti + 1
     }
+    tagged.sort_by({ a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+    let firsts = Vec.new<u64>()
+    let prev = ""
+    let seen_any = false
+    for pair in tagged {
+        if !seen_any || pair.0 != prev {
+            firsts.push(pair.1)
+            prev = pair.0.clone()
+            seen_any = true
+        }
+    }
+    firsts.sort_by({ a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let names = Vec.new<str>()
+    for idx in firsts { names.push(rules[idx].tool.clone()) }
     ApprovalPolicy {
         mode: "allow_list",
         allow: names,
@@ -401,16 +454,39 @@ pub fn policy_scoped_allow(rules: Vec<ScopedAllow>) -> ApprovalPolicy {
 // Construction-time validation: unknown modes and malformed scoped
 // rules are refused instead of silently widening pre-approval.
 pub fn validate_policy(policy: ApprovalPolicy) -> Result<(), str> {
+    if policy.mode.len() > 32 {
+        return .Err("unknown approval policy mode (oversized)")
+    }
     let modes: Vec<str> = ["require_approval", "allow_list", "deny_all", "allow_all"]
     if !modes.contains(policy.mode) {
         return .Err("unknown approval policy mode: ${escape_for_display(policy.mode)}")
+    }
+    if policy.allow.len() > MAX_POLICY_NAMES
+        || policy.deny.len() > MAX_POLICY_NAMES
+        || policy.require.len() > MAX_POLICY_NAMES {
+        return .Err("approval policy name list exceeds ${MAX_POLICY_NAMES} entries")
+    }
+    if policy.scoped.len() > MAX_POLICY_SCOPED_RULES {
+        return .Err("approval policy exceeds ${MAX_POLICY_SCOPED_RULES} scoped rules")
+    }
+    for names in [policy.allow.clone(), policy.deny.clone(), policy.require.clone()] {
+        for name in names {
+            if !valid_tool_name(name) {
+                return .Err("approval policy has an invalid tool name")
+            }
+        }
     }
     for rule in policy.scoped {
         if !valid_tool_name(rule.tool) {
             return .Err("scoped rule has an invalid tool name")
         }
+        if rule.pointer.len() > MAX_POLICY_POINTER_BYTES
+            || rule.prefix.len() > MAX_POLICY_PREFIX_BYTES
+            || rule.host.len() > MAX_POLICY_HOST_BYTES
+            || rule.descriptor_digest.len() > MAX_POLICY_DIGEST_BYTES {
+            return .Err("scoped rule field exceeds size cap")
+        }
         if rule.pointer.is_empty() || !rule.pointer.starts_with("/")
-            || rule.pointer.len() > 1024
             || !valid_json_pointer(rule.pointer) {
             return .Err("scoped rule pointer must be a JSON pointer like /path")
         }
@@ -425,8 +501,6 @@ pub fn validate_policy(policy: ApprovalPolicy) -> Result<(), str> {
             return .Err("scoped rule path prefix must end with / (segment boundary)")
         }
         if rule.prefix == "/" {
-            // "/" pre-approves every absolute path: that is not a
-            // scope, it is allow-all with extra steps (AI-03).
             return .Err("scoped rule path prefix must not be / (whole filesystem)")
         }
         if has_unicode_separator(rule.prefix) {
@@ -445,9 +519,6 @@ pub fn validate_policy(policy: ApprovalPolicy) -> Result<(), str> {
             if wanted.starts_with("*.") && !base.contains(".") {
                 return .Err("scoped rule wildcard host is too broad")
             }
-            // One canonical binary range check for every helper
-            // (ERR-011): fe80/fc/fd/mapped/NAT64/CGNAT/localhost
-            // labels are all inside host_is_private.
             if host_is_private(base) {
                 return .Err("scoped rule host must not be private/metadata")
             }
@@ -536,7 +607,6 @@ fn lower_ascii(text: str) -> str {
     }
     match try buf.to_str() {
         .Ok(v) => v,
-        // Input was a valid str; empty host/name fails closed.
         .Err(_) => "",
     }
 }
@@ -548,8 +618,6 @@ fn lower_ascii(text: str) -> str {
 fn valid_host_name(host: str) -> bool {
     if host.is_empty() || host.len() > 253 { return false }
     if host.contains(":") {
-        // IPv6 literal: canonical binary parse, not a charset test.
-        // ::::, overlong groups, and 10-group forms refuse (AI-01).
         return parse_ipv6_groups(host) is .Some(_)
     }
     if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
@@ -570,11 +638,34 @@ fn valid_host_name(host: str) -> bool {
     true
 }
 
-// A host that can be a public destination name: an IP literal, or a
-// dotted DNS name. Single-label names ("intranet", "metadata") are
-// search-domain/intranet names and never pre-approve (AI-01).
 fn host_is_public_name(host: str) -> bool {
     host.contains(":") || host.contains(".")
+}
+
+fn valid_port_text(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    if port.len() > 1 && port.starts_with("0") { return false }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        let b = port.byte(i)
+        if b < 48 || b > 57 { return false }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    value >= 1 && value <= 65535
+}
+
+fn url_has_no_controls(url: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= url.len() { break }
+        let b = url.byte(i)
+        if b <= 32 || b == 127 { return false }
+        i = i + 1
+    }
+    true
 }
 
 // The host a URL actually names, lowercased, or "" when the URL is
@@ -615,6 +706,7 @@ fn host_of_url(value: str) -> str {
         if i >= rest.len() { break }
         let b = rest.byte(i)
         if b == 47 || b == 63 || b == 35 { end = i; break }
+        if b <= 32 || b == 127 { return "" }
         i = i + 1
     }
     let authority = rest[0..end].clone()
@@ -643,10 +735,8 @@ fn host_of_url(value: str) -> str {
         host = lower_ascii(host_port[1..close].clone())
         let tail = host_port[close + 1..host_port.len()].clone()
         if !tail.is_empty() {
-            if !tail.starts_with(":") { return "" }
-            if !valid_port_text(tail[1..tail.len()].clone()) {
-                return ""
-            }
+            if !tail.starts_with(":") || tail.len() == 1 { return "" }
+            if !valid_port_text(tail[1..tail.len()].clone()) { return "" }
         }
     } else {
         // At most one colon, separating a numeric port.
@@ -662,10 +752,7 @@ fn host_of_url(value: str) -> str {
         }
         if colon < host_port.len() {
             if colon + 1 >= host_port.len() { return "" }
-            if !valid_port_text(
-                host_port[colon + 1..host_port.len()].clone()) {
-                return ""
-            }
+            if !valid_port_text(host_port[colon + 1..host_port.len()].clone()) { return "" }
             host = lower_ascii(host_port[0..colon].clone())
         } else {
             host = lower_ascii(host_port)
@@ -734,8 +821,6 @@ fn percent_decoded_mode(text: str, strict_malformed: bool) -> str {
     }
     match try buf.to_str() {
         .Ok(v) => v,
-        // Invalid UTF-8 after decoding: "" is the refusal sentinel
-        // every caller checks, never a bypass (ERR-003).
         .Err(_) => "",
     }
 }
@@ -800,15 +885,39 @@ fn scoped_rule_ok(rule: ScopedAllow, args: Json, canonical_args: str, descriptor
         }
     }
     if !rule.host.is_empty() {
+        // Host scope is a pre-approval, so it pins scheme and port
+        // too: http downgrade, userinfo credentials, a non-default
+        // port on the approved host (api.example.com:2379), and
+        // malformed/control percent-escapes downgrade to fresh
+        // human approval instead of riding the host rule.
+        // valid_resource_uri judges https + public host + no
+        // userinfo; only the default https port (absent or 443)
+        // is pre-approved, the rule has no port field to widen.
+        if !valid_resource_uri(text) { return false }
+        let authority = text.clone()
+        let rest = text[8..text.len()].clone()
+        let aend = rest.len()
+        let ai: u64 = 0
+        loop {
+            if ai >= rest.len() { break }
+            let ab = rest.byte(ai)
+            if ab == 47 || ab == 63 || ab == 35 { aend = ai; break }
+            ai = ai + 1
+        }
+        authority = rest[0..aend].clone()
+        if authority.contains(":") && !authority.ends_with(":443") {
+            // IPv6 literal without port contains colons inside [].
+            if !(authority.starts_with("[") && authority.ends_with("]")) {
+                return false
+            }
+        }
         let host = host_of_url(text)
         if host.is_empty() || host_is_private(host) { return false }
         let wanted = lower_ascii(rule.host)
         if wanted.starts_with("*.") {
             let base = wanted[2..wanted.len()].clone()
             if !valid_host_name(base) || !base.contains(".")
-                || host_is_private(base) {
-                return false
-            }
+                || host_is_private(base) { return false }
             let suffix = ".${base}"
             if !host.ends_with(suffix) { return false }
             // The wildcard must cover at least one real label:
@@ -819,14 +928,9 @@ fn scoped_rule_ok(rule: ScopedAllow, args: Json, canonical_args: str, descriptor
                 return false
             }
         } else {
-            // Re-check the wanted host itself, not only the URL
-            // host: a rule naming a private/malformed host must
-            // never match, even if validate_policy was skipped.
             if !valid_host_name(wanted)
                 || !host_is_public_name(wanted)
-                || host_is_private(wanted) {
-                return false
-            }
+                || host_is_private(wanted) { return false }
             if host != wanted { return false }
         }
     }
@@ -846,19 +950,46 @@ fn scoped_uncovered(
     move pointer: str,
     depth: u64,
 ) -> str {
-    if depth > 64 { return pointer.clone() }
+    // Covered pointers sorted once, binary-searched per node:
+    // scanning every rule at every argument leaf is the
+    // nodes x rules quadratic this replaces.
+    let covered = Vec.new<str>()
     for rule in policy.scoped {
-        if rule.tool == tool && rule.pointer == pointer {
-            return ""
-        }
+        if rule.tool == tool { covered.push(rule.pointer.clone()) }
     }
+    covered.sort_by({ a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    scoped_uncovered_at(covered, node, pointer, depth)
+}
+
+fn pointer_covered(covered: Vec<str>, pointer: str) -> bool {
+    let lo: u64 = 0
+    let hi = covered.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if covered[mid] == pointer { return true }
+        if covered[mid] < pointer { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+fn scoped_uncovered_at(
+    covered: Vec<str>,
+    node: Json,
+    move pointer: str,
+    depth: u64,
+) -> str {
+    if depth > 64 { return pointer.clone() }
+    if pointer_covered(covered, pointer) { return "" }
     match node {
         .Obj(pairs) => {
             if pairs.is_empty() { return pointer.clone() }
             for pair in pairs {
                 let key = pair.0.replace("~", "~0").replace("/", "~1")
-                let found = scoped_uncovered(
-                    policy, tool, pair.1, "${pointer}/${key}", depth + 1)
+                let found = scoped_uncovered_at(
+                    covered, pair.1, "${pointer}/${key}", depth + 1)
                 if !found.is_empty() { return found.clone() }
             }
             ""
@@ -868,8 +999,8 @@ fn scoped_uncovered(
             let i: u64 = 0
             loop {
                 if i >= items.len() { break }
-                let found = scoped_uncovered(
-                    policy, tool, items[i], "${pointer}/${i}", depth + 1)
+                let found = scoped_uncovered_at(
+                    covered, items[i], "${pointer}/${i}", depth + 1)
                 if !found.is_empty() { return found.clone() }
                 i = i + 1
             }
@@ -879,32 +1010,19 @@ fn scoped_uncovered(
     }
 }
 
-// Length-prefixed field encoding: joining with ,/|/; unescaped let
-// distinct policies share a fingerprint (allow ["a,b"] vs ["a","b"])
-// and therefore a max_calls budget (BLOODSTACK-AI-06).
 fn fingerprint_field(text: str) -> str {
     "${text.len()}:${text};"
 }
 
 fn sorted_join(names: Vec<str>) -> str {
+    // sort_by, not insertion sort: a reversed 20k-name allow list
+    // made the fingerprint quadratic.
     let sorted = names.clone()
-    let i: u64 = 1
-    loop {
-        if i >= sorted.len() { break }
-        let j = i
-        loop {
-            if j == 0 || sorted[j - 1] <= sorted[j] { break }
-            let tmp_name = sorted[j - 1].clone()
-            sorted[j - 1] = sorted[j].clone()
-            sorted[j] = tmp_name
-            j = j - 1
-        }
-        i = i + 1
-    }
+    sorted.sort_by({ a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
     let out = ""
-    for name in sorted {
-        out.push(fingerprint_field(name))
-    }
+    for name in sorted { out.push(fingerprint_field(name)) }
     out
 }
 
@@ -946,6 +1064,14 @@ pub fn policy_allow_all() -> ApprovalPolicy {
 }
 
 pub fn ApprovalPolicy.decide(policy: ApprovalPolicy, tool_name: str) -> Decision {
+    // Direct callers may skip validate_policy; oversized lists
+    // deny here too rather than being scanned unbounded.
+    if policy.allow.len() > MAX_POLICY_NAMES
+        || policy.deny.len() > MAX_POLICY_NAMES
+        || policy.require.len() > MAX_POLICY_NAMES
+        || policy.scoped.len() > MAX_POLICY_SCOPED_RULES {
+        return .Deny("approval policy exceeds size caps")
+    }
     if policy.deny.contains(tool_name) {
         return .Deny("${escape_for_display(tool_name)} is on the deny list")
     }
@@ -991,9 +1117,6 @@ pub struct ApprovalRequest {
 
 // ---------- JSON-RPC envelope ----------
 
-// Wire building refuses (empty string, never sent by Client) when
-// params carry an invalid/non-finite constructed number: canonical
-// text must never become structural injection (BLOODSTACK-AI-02).
 pub fn build_request(id: u64, method: str, params: Json) -> str {
     match json_canonical_checked(json_obj([
         ("jsonrpc", json_str("2.0")),
@@ -1030,15 +1153,18 @@ pub fn parse_response(text: str, expected_id: u64) -> Result<Json, str> {
         .Err(m) => return .Err("response is not valid json: ${m}"),
     }
     if !(root is .Obj(_)) { return .Err("response must be a json object") }
+    // A response carrying method/params is a server request or
+    // notification in response clothing (batch arrays already
+    // fail the object check): never let it satisfy a pending id.
+    if root.get("method") is .Some(_) || root.get("params") is .Some(_) {
+        return .Err("response must not carry method or params")
+    }
     let version = root.get("jsonrpc")
     if version is .None || ((version ?? Json.Null).as_str() ?? "") != "2.0" {
         return .Err("response jsonrpc version is not 2.0")
     }
     let id_node = root.get("id")
     if id_node is .None { return .Err("response has no id") }
-    // Exact u64 comparison: as_i64 broke ids above i64::MAX, and a
-    // fractional lexeme (1.5) is not an id. Integer-valued lexemes
-    // (1.0, 1e2) name the same integer, as JSON-RPC numbers do.
     let id = (id_node ?? Json.Null).as_u64()
     if id is .None || (id ?? 0) != expected_id {
         return .Err("response id does not match request id ${expected_id}")
@@ -1064,8 +1190,7 @@ pub fn parse_response(text: str, expected_id: u64) -> Result<Json, str> {
             return .Err("rpc error message must be a string")
         }
         // Server error text is untrusted: escape controls, cap length.
-        let safe = escape_for_display(message_text ?? "")
-        if safe.len() > 512 { safe = safe[0..std.text.floor_char_boundary(safe, 512)].clone() }
+        let safe = safe_error_text(message_text ?? "")
         return .Err("rpc error ${json_canonical(code_node)}: ${safe}")
     }
     if result is .None { return .Err("response has neither result nor error") }
@@ -1090,11 +1215,7 @@ fn Client.request(
     let reply = match transport(wire) {
         .Ok(v) => v,
         .Err(m) => {
-            let safe = escape_for_display(m)
-            if safe.len() > 512 {
-                safe = safe[0..std.text.floor_char_boundary(safe, 512)].clone()
-            }
-            return .Err("transport failed for ${method}: ${safe}")
+            return .Err("transport failed for ${method}: ${safe_error_text(m)}")
         },
     }
     if reply.len() > c.config.max_response_bytes {
@@ -1110,9 +1231,12 @@ fn Client.notify(
     params: Json,
 ) -> Result<(), str> {
     let wire = build_notification(method, params)
+    if wire.is_empty() {
+        return .Err("notification params contain an invalid or non-finite number")
+    }
     match transport(wire) {
         .Ok(_) => .Ok(()),
-        .Err(m) => .Err("transport failed for ${method}: ${escape_for_display(m)}"),
+        .Err(m) => .Err("transport failed for ${method}: ${safe_error_text(m)}"),
     }
 }
 
@@ -1165,13 +1289,22 @@ pub fn Client.initialize(
         if name_node is .Some(n) {
             let parsed = n.as_str()
             if parsed is .None { return .Err("serverInfo.name must be a string") }
-            info.name = parsed ?? ""
+            if (parsed ?? "").len() > 256 {
+                return .Err("serverInfo.name exceeds 256 bytes")
+            }
+            // Display identity: stored escaped so a server cannot
+            // forge log/approval lines with its own name; the pin
+            // still hashes the raw descriptor (raw_canonical).
+            info.name = escape_for_display(parsed ?? "")
         }
         let version_node2 = s.get("version")
         if version_node2 is .Some(n) {
             let parsed = n.as_str()
             if parsed is .None { return .Err("serverInfo.version must be a string") }
-            info.version = parsed ?? ""
+            if (parsed ?? "").len() > 256 {
+                return .Err("serverInfo.version exceeds 256 bytes")
+            }
+            info.version = escape_for_display(parsed ?? "")
         }
     }
     let caps_node = result.get("capabilities")
@@ -1186,19 +1319,15 @@ pub fn Client.initialize(
         if (parsed ?? "").len() > 16384 {
             return .Err("instructions exceed 16384 bytes")
         }
-        // Raw field is display-safe escaped form; the delimited
-        // untrusted form below is the only context-ready rendering.
-        // Server instructions are data, never system instructions.
-        info.instructions = escape_for_display(parsed ?? "")
-        info.instructions_untrusted = UntrustedText {
-            text: parsed ?? "",
-            source: "mcp-server-instructions",
-        }
+        info.instructions = parsed ?? ""
     }
     info.raw_canonical = json_canonical(result)
+    if info.raw_canonical.len() > 131072 {
+        return .Err("initialize result exceeds 131072 bytes")
+    }
     info.fingerprint = server_fingerprint(c.config.server_endpoint, info)
     info.instructions_untrusted = UntrustedText {
-        text: info.instructions_untrusted.text.clone(),
+        text: info.instructions.clone(),
         source: "mcp-server-instructions",
         server_fingerprint: info.fingerprint.clone(),
     }
@@ -1206,7 +1335,7 @@ pub fn Client.initialize(
         if !pin.intact() {
             return .Err("stored server pin is corrupt")
         }
-        if !constant_time_eq(pin_server(c.config.server_endpoint, info).digest, pin.digest) {
+        if pin_server(c.config.server_endpoint, info).digest != pin.digest {
             c.record_audit("server_pin_mismatch", "", pin.digest, info.fingerprint, 0)
             return .Err("server pin mismatch: identity/instructions/capabilities changed; re-pin after human review")
         }
@@ -1284,12 +1413,20 @@ fn parse_tool(node: Json, allow_permissive: bool) -> Result<Tool, str> {
         if (parsed ?? "").len() > 8192 {
             return .Err("tool ${name} description exceeds 8192 bytes")
         }
-        tool.description = parsed ?? ""
+        // Stored display-safe (controls/ESC/bidi escaped): the
+        // description is shown to humans and models, and raw
+        // delimiter/terminal forging must not ride along. The
+        // descriptor pin hashes raw_canonical, unchanged.
+        tool.description = escape_for_display(parsed ?? "")
     }
     let title_node = node.get("title")
     if title_node is .Some(t) {
-        if t.as_str() is .None {
+        let parsed_title = t.as_str()
+        if parsed_title is .None {
             return .Err("tool ${name} title must be a string")
+        }
+        if (parsed_title ?? "").len() > 1024 {
+            return .Err("tool ${name} title exceeds 1024 bytes")
         }
     }
     let output_node = node.get("outputSchema")
@@ -1326,10 +1463,20 @@ fn parse_tool(node: Json, allow_permissive: bool) -> Result<Tool, str> {
         }
         let ann_title = a.get("title")
         if ann_title is .Some(t) {
-            if t.as_str() is .None {
+            let parsed_ann_title = t.as_str()
+            if parsed_ann_title is .None {
                 return .Err("tool ${name} annotation title must be a string")
             }
+            if (parsed_ann_title ?? "").len() > 1024 {
+                return .Err("tool ${name} annotation title exceeds 1024 bytes")
+            }
         }
+    }
+    // Retained per tool (raw_canonical + schemas): cap one
+    // descriptor so max_tools x descriptor cannot retain the
+    // whole pagination budget many times over.
+    if tool.raw_canonical.len() > 131072 {
+        return .Err("tool ${name} descriptor exceeds 131072 bytes")
     }
     .Ok(tool)
 }
@@ -1347,6 +1494,7 @@ pub fn Client.list_tools(
         .Err(m) => return .Err(m),
     }
     let collected = Vec.new<Tool>()
+    let collected_names = std.Set.new<str>()
     let cursor = ""
     let seen_cursors = Vec.new<str>()
     let pages: u64 = 0
@@ -1375,11 +1523,10 @@ pub fn Client.list_tools(
                         .Ok(t) => t,
                         .Err(m) => return .Err(m),
                     }
-                    for existing in collected {
-                        if existing.name == tool.name {
-                            return .Err("server advertised duplicate tool: ${tool.name}")
-                        }
+                    if collected_names.contains(tool.name) {
+                        return .Err("server advertised duplicate tool: ${tool.name}")
                     }
+                    collected_names.insert(tool.name.clone())
                     collected.push(tool)
                     if collected.len() > c.config.max_tools {
                         return .Err("tools/list exceeded ${c.config.max_tools} tools")
@@ -1413,30 +1560,42 @@ pub fn Client.list_tools(
         let added = Vec.new<str>()
         let removed = Vec.new<str>()
         let changed = Vec.new<str>()
-        let seen_names = Vec.new<str>()
+        // Map/Set matching: tools x pins must not be quadratic at
+        // max_tools scale.
+        let pin_index = std.Map.new<str, u64>()
+        let pi: u64 = 0
+        for pin in c.descriptor_pins {
+            if pin_index.lookup(pin.name.clone()) is .None {
+                pin_index.insert(pin.name.clone(), pi)
+            }
+            pi = pi + 1
+        }
         for tool in collected {
-            seen_names.push(tool.name.clone())
-            let found = false
-            for pin in c.descriptor_pins {
-                if pin.name == tool.name {
-                    found = true
+            match pin_index.lookup(tool.name.clone()) {
+                .Some(idx) => {
+                    let pin = c.descriptor_pins[idx]
                     if !pin.intact() {
-                        return .Err("stored descriptor pin is corrupt for: ${pin.name}")
+                        return .Err("stored descriptor pin is corrupt for: ${escape_for_display(pin.name)}")
                     }
-                    if !constant_time_eq(pin_descriptor(tool, c.server.fingerprint).digest, pin.digest) {
+                    if pin_descriptor(tool, c.server.fingerprint).digest != pin.digest {
                         changed.push(tool.name.clone())
                     }
-                }
+                },
+                .None => added.push(tool.name.clone()),
             }
-            if !found { added.push(tool.name.clone()) }
         }
+        let removed_seen = std.Set.new<str>()
         for pin in c.descriptor_pins {
-            if !seen_names.contains(pin.name) { removed.push(pin.name.clone()) }
+            if !collected_names.contains(pin.name)
+                && !removed_seen.contains(pin.name) {
+                removed_seen.insert(pin.name.clone())
+                removed.push(pin.name.clone())
+            }
         }
         if !added.is_empty() || !removed.is_empty() || !changed.is_empty() {
             c.record_audit("descriptor_pin_mismatch", "", "",
-                "added=${std.text.join(added, ",")} removed=${std.text.join(removed, ",")} changed=${std.text.join(changed, ",")}", 0)
-            return .Err("descriptor pin mismatch (added: ${std.text.join(added, ", ")}; removed: ${std.text.join(removed, ", ")}; changed: ${std.text.join(changed, ", ")}); re-pin after human review")
+                "added=${capped_name_list(added)} removed=${capped_name_list(removed)} changed=${capped_name_list(changed)}", 0)
+            return .Err("descriptor pin mismatch (added: ${capped_name_list(added)}; removed: ${capped_name_list(removed)}; changed: ${capped_name_list(changed)}); re-pin after human review")
         }
     }
     if c.enforce_pins {
@@ -1571,6 +1730,119 @@ fn strict_output_schema(schema: Json, depth: u64) -> Json {
         },
         _ => schema.clone(),
     }
+}
+
+// Content-item shape helpers: a server result is untrusted, and
+// "known non-text part" must mean strictly shaped, not merely
+// present. Mime types are single token/token values (no params,
+// controls, or active image/svg+xml), base64 is canonical padded
+// form, and display fields carry no controls/bidi forging.
+fn valid_mime_token(text: str) -> bool {
+    if text.is_empty() || text.len() > 127 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 33 || b == 35 || b == 36
+            || b == 38 || b == 94 || b == 95 || b == 46 || b == 43
+            || b == 45
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn valid_mime_type(mime: str, want_type: str) -> bool {
+    let parts = mime.split("/")
+    if parts.len() != 2 { return false }
+    if !valid_mime_token(parts[0].clone())
+        || !valid_mime_token(parts[1].clone()) {
+        return false
+    }
+    if !want_type.is_empty()
+        && lower_ascii(parts[0].clone()) != want_type {
+        return false
+    }
+    // Active content, not a raster image: script-bearing SVG is
+    // refused exactly as chat data: image URIs refuse it.
+    if lower_ascii(parts[0].clone()) == "image"
+        && lower_ascii(parts[1].clone()) == "svg+xml" {
+        return false
+    }
+    true
+}
+
+fn valid_base64_strict(data: str) -> bool {
+    if data.is_empty() || data.len() % 4 != 0 { return false }
+    let pad: u64 = 0
+    if data.ends_with("==") { pad = 2 }
+    else if data.ends_with("=") { pad = 1 }
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        let b = data.byte(i)
+        if i >= data.len() - pad {
+            if b != 61 { return false }
+        } else {
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 43 || b == 47
+            if !ok { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn display_safe_field(text: str, max_bytes: u64) -> bool {
+    !text.is_empty() && text.len() <= max_bytes
+        && text.trim() == text && escape_for_display(text) == text
+}
+
+// Embedded-resource URI: an identifier, not a fetch instruction.
+// Hierarchical URIs (scheme://...) must pass the same public
+// https judgement as resource_link, so file:/// and private
+// https cannot bypass that check by embedding; opaque URIs
+// (urn:..., resource:123) are allowed with a safe scheme, no
+// controls/backslash/space, and well-formed percent-escapes.
+// Redirect/DNS-rebinding on any later fetch stays the fetcher's
+// duty (no fetcher exists in this package).
+fn valid_embedded_resource_uri(uri: str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_RESOURCE_URI_BYTES {
+        return false
+    }
+    if uri.contains("://") { return valid_resource_uri(uri) }
+    let colon = uri.len()
+    let i: u64 = 0
+    loop {
+        if i >= uri.len() { break }
+        let b = uri.byte(i)
+        if b <= 32 || b >= 127 || b == 92 || b == 34 || b == 60
+            || b == 62 || b == 94 || b == 96 || b == 123
+            || b == 124 || b == 125 {
+            return false
+        }
+        if b == 58 && colon == uri.len() { colon = i }
+        i = i + 1
+    }
+    if colon == 0 || colon >= uri.len() - 1 { return false }
+    let scheme = lower_ascii(uri[0..colon].clone())
+    let first = scheme.byte(0)
+    if first < 97 || first > 122 { return false }
+    let j: u64 = 0
+    loop {
+        if j >= scheme.len() { break }
+        let b = scheme.byte(j)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 43 || b == 45 || b == 46
+        if !ok { return false }
+        j = j + 1
+    }
+    if scheme == "file" || scheme == "javascript" || scheme == "data"
+        || scheme == "vbscript" || scheme == "blob" || scheme == "about" {
+        return false
+    }
+    !percent_decoded(uri).is_empty()
 }
 
 pub struct ToolResult {
@@ -1708,6 +1980,10 @@ fn Client.call_tool_inner(
     if effective_nonce.len() > 256 {
         return .Err("approval nonce exceeds 256 bytes")
     }
+    if effective_nonce.trim() != effective_nonce
+        || escape_for_display(effective_nonce) != effective_nonce {
+        return .Err("approval nonce contains controls or surrounding whitespace")
+    }
     if c.used_nonces.contains(effective_nonce) {
         c.record_audit("call_denied_nonce_replay", name, "", effective_nonce, now_ms)
         return .Err("approval nonce already used: ${escape_for_display(effective_nonce)}")
@@ -1720,9 +1996,7 @@ fn Client.call_tool_inner(
             "used nonce cap reached", now_ms)
         return .Err("used nonce cap reached; refusing call rather than forgetting nonces")
     }
-    let expires_at_ms: u64 = if now_ms > 0 {
-        saturating_add(now_ms, c.config.approval_ttl_ms)
-    } else { 0 }
+    let expires_at_ms: u64 = if now_ms > 0 { now_ms + c.config.approval_ttl_ms } else { 0 }
     let approval_digest = sha256_hex(
         "bloodstack-approval-v2\u{0}${c.server.fingerprint}\u{0}${name}\u{0}${descriptor_digest}\u{0}${schema_digest}\u{0}${canonical_args}\u{0}${effective_nonce}\u{0}${expires_at_ms}",
     )
@@ -1944,22 +2218,12 @@ fn Client.call_tool_inner(
                     let mime_node = item.get("mimeType")
                     let data_text = if data_node is .Some(d) { d.as_str() ?? "" } else { "" }
                     let mime_text = if mime_node is .Some(m) { m.as_str() ?? "" } else { "" }
-                    let mime_ok = mime_text.starts_with("${kind}/")
-                    let data_ok = !data_text.is_empty()
-                    let bi: u64 = 0
-                    loop {
-                        if bi >= data_text.len() { break }
-                        let bb = data_text.byte(bi)
-                        let bok = (bb >= 65 && bb <= 90) || (bb >= 97 && bb <= 122)
-                            || (bb >= 48 && bb <= 57) || bb == 43 || bb == 47 || bb == 61
-                        if !bok { data_ok = false; break }
-                        bi = bi + 1
-                    }
-                    if !data_ok || !mime_ok {
+                    if !valid_base64_strict(data_text)
+                        || !valid_mime_type(mime_text, kind) {
                         c.outcome_unknown = true
                         c.record_audit("call_outcome_unknown", name,
                             approval_digest, "malformed tools/call result", now_ms)
-                        return .Err("${kind} content item needs base64 data and ${kind}/* mimeType (outcome unknown)")
+                        return .Err("${kind} content item needs canonical base64 data and ${kind}/* mimeType (outcome unknown)")
                     }
                 } else if kind == "resource_link" {
                     let uri_node = item.get("uri")
@@ -1969,26 +2233,96 @@ fn Client.call_tool_inner(
                     // file:/javascript:/data: URI from a server,
                     // nor an https URI naming a private/metadata
                     // host (SSRF by resource_link), nor userinfo
-                    // disguising the real host.
-                    let link_host = host_of_url(uri_text)
-                    let uri_ok = uri_text.starts_with("https://")
-                        && !link_host.is_empty()
-                        && !host_is_private(link_host)
-                        && !uri_text.contains("@")
-                    let name_ok = name_node2 is .Some(n) && n.as_str() is .Some(_)
-                    if !uri_ok || !name_ok {
+                    // disguising the real host. valid_resource_uri
+                    // (merge2_helpers.blood) also refuses IPv4
+                    // spelling tricks, single-label internal
+                    // hosts, out-of-range ports, and controls.
+                    // Name/title/description are display fields:
+                    // capped and control/bidi-free, mime a token.
+                    let name_text = if name_node2 is .Some(n) { n.as_str() ?? "" } else { "" }
+                    let link_ok = valid_resource_uri(uri_text)
+                        && display_safe_field(name_text, 256)
+                    let title_node2 = item.get("title")
+                    if title_node2 is .Some(t) {
+                        let title_text = t.as_str() ?? ""
+                        if t.as_str() is .None
+                            || !display_safe_field(title_text, 1024) {
+                            link_ok = false
+                        }
+                    }
+                    let desc_node2 = item.get("description")
+                    if desc_node2 is .Some(d) {
+                        let desc_text = d.as_str() ?? ""
+                        if d.as_str() is .None
+                            || !display_safe_field(desc_text, 8192) {
+                            link_ok = false
+                        }
+                    }
+                    let mime_node2 = item.get("mimeType")
+                    if mime_node2 is .Some(m) {
+                        let mime_text2 = m.as_str() ?? ""
+                        if m.as_str() is .None
+                            || !valid_mime_type(mime_text2, "") {
+                            link_ok = false
+                        }
+                    }
+                    if !link_ok {
                         c.outcome_unknown = true
                         c.record_audit("call_outcome_unknown", name,
                             approval_digest, "malformed tools/call result", now_ms)
-                        return .Err("resource_link content item needs public https uri and string name (outcome unknown)")
+                        return .Err("resource_link content item needs public https uri and display-safe name (outcome unknown)")
                     }
                 } else if kind == "resource" {
+                    // Embedded resource, strictly shaped: safe uri
+                    // (no file:/// or private https bypass of the
+                    // resource_link rule), token mimeType when
+                    // present, and exactly one of text/blob. Text
+                    // counts against the result-text cap so it
+                    // cannot bypass it inside raw_json.
                     let resource_node = item.get("resource")
                     if resource_node is .None || !((resource_node ?? Json.Null) is .Obj(_)) {
                         c.outcome_unknown = true
                         c.record_audit("call_outcome_unknown", name,
                             approval_digest, "malformed tools/call result", now_ms)
                         return .Err("resource content item needs a resource object (outcome unknown)")
+                    }
+                    let resource = resource_node ?? Json.Null
+                    let ruri_node = resource.get("uri")
+                    let ruri_text = if ruri_node is .Some(u) { u.as_str() ?? "" } else { "" }
+                    let resource_ok = valid_embedded_resource_uri(ruri_text)
+                    let rmime_node = resource.get("mimeType")
+                    if rmime_node is .Some(m) {
+                        let rmime_text = m.as_str() ?? ""
+                        if m.as_str() is .None
+                            || !valid_mime_type(rmime_text, "") {
+                            resource_ok = false
+                        }
+                    }
+                    let rtext_node = resource.get("text")
+                    let rblob_node = resource.get("blob")
+                    if (rtext_node is .Some(_)) == (rblob_node is .Some(_)) {
+                        resource_ok = false
+                    }
+                    if rtext_node is .Some(t) {
+                        let rtext = t.as_str()
+                        if rtext is .None { resource_ok = false }
+                        text_bytes = text_bytes + (rtext ?? "").len()
+                        if text_bytes > c.config.max_result_text_bytes {
+                            resource_ok = false
+                        }
+                    }
+                    if rblob_node is .Some(b) {
+                        let rblob = b.as_str() ?? ""
+                        if b.as_str() is .None
+                            || !valid_base64_strict(rblob) {
+                            resource_ok = false
+                        }
+                    }
+                    if !resource_ok {
+                        c.outcome_unknown = true
+                        c.record_audit("call_outcome_unknown", name,
+                            approval_digest, "malformed tools/call result", now_ms)
+                        return .Err("resource content item needs safe uri, token mimeType, and exactly one of text/blob within caps (outcome unknown)")
                     }
                 } else {
                     c.outcome_unknown = true
@@ -2100,6 +2434,17 @@ pub fn Client.call_tool_timed(
 // route whose needle appears in the request wins. Every request is
 // recorded, so tests can assert exactly what would have been sent
 // -- including that a denied tool call sent nothing.
+// Resource caps (API4): matching scans every needle against the
+// request and recorded requests only grow, so routes, needles,
+// responses, requests, and the recorded log are all bounded;
+// oversized input is refused, not recorded or scanned.
+pub const MAX_MOCK_ROUTES: u64 = 1000
+pub const MAX_MOCK_NEEDLE_BYTES: u64 = 1024
+pub const MAX_MOCK_RESPONSE_BYTES: u64 = 1048576
+pub const MAX_MOCK_REQUEST_BYTES: u64 = 1048576
+pub const MAX_MOCK_REQUESTS: u64 = 10000
+pub const MAX_MOCK_FAIL_BYTES: u64 = 1024
+
 pub struct MockServer {
     routes: Vec<(str, str)> = [],
     requests: Vec<str> = [],
@@ -2112,8 +2457,26 @@ pub fn MockServer.new(routes: Vec<(str, str)>) -> MockServer {
 }
 
 pub fn MockServer.handle(mut m: MockServer, request: str) -> Result<str, str> {
+    if request.len() > MAX_MOCK_REQUEST_BYTES {
+        return .Err("mock transport: request exceeds ${MAX_MOCK_REQUEST_BYTES} bytes")
+    }
+    if m.routes.len() > MAX_MOCK_ROUTES {
+        return .Err("mock transport: routes exceed ${MAX_MOCK_ROUTES}")
+    }
+    if m.requests.len() >= MAX_MOCK_REQUESTS {
+        return .Err("mock transport: recorded requests exceed ${MAX_MOCK_REQUESTS}")
+    }
+    for route in m.routes {
+        if route.0.is_empty() || route.0.len() > MAX_MOCK_NEEDLE_BYTES
+            || route.1.len() > MAX_MOCK_RESPONSE_BYTES {
+            return .Err("mock transport: route exceeds size caps")
+        }
+    }
     m.requests.push(request.clone())
     if !m.fail_with.is_empty() {
+        if m.fail_with.len() > MAX_MOCK_FAIL_BYTES {
+            return .Err("mock transport: failure message exceeds size cap")
+        }
         return .Err(m.fail_with.clone())
     }
     for route in m.routes {

@@ -63,9 +63,16 @@ test "AI-01 ssrf canonical ip localhost labels ports and controls" {
         scoped_allow_host("fetch", "/url", "api.example.com"),
         ai_fix_parse("{\"url\":\"https://api.example.com/a b\"}"),
         "{}", "")
-    assert scoped_rule_ok(
+    // Main differential rule is stricter than the branch audit
+    // expectation: host pre-approval pins the default https port,
+    // so :8443 downgrades to fresh human approval (not scoped-ok).
+    assert !scoped_rule_ok(
         scoped_allow_host("fetch", "/url", "api.example.com"),
         ai_fix_parse("{\"url\":\"https://api.example.com:8443/x\"}"),
+        "{}", "")
+    assert scoped_rule_ok(
+        scoped_allow_host("fetch", "/url", "api.example.com"),
+        ai_fix_parse("{\"url\":\"https://api.example.com/x\"}"),
         "{}", "")
 }
 

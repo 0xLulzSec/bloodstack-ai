@@ -33,6 +33,7 @@ pub fn role_from_name(name: str) -> Result<Role, str> {
     if name == "user" { return .Ok(.User) }
     if name == "assistant" { return .Ok(.Assistant) }
     if name == "tool" { return .Ok(.Tool) }
+    if name.len() > 32 { return .Err("unknown chat role (oversized)") }
     .Err("unknown chat role: ${escape_for_display(name)}")
 }
 
@@ -68,17 +69,28 @@ pub struct Message {
 
 pub const MAX_IMAGE_DATA_URI_BYTES: u64 = 5242880
 pub const MAX_TOOL_RESULT_BYTES: u64 = 262144
-// Conversation shape caps (BLOODSTACK-AI-04): validation was
-// quadratic in call ids and unbounded in messages/parts/errors.
-pub const MAX_CONVERSATION_MESSAGES: u64 = 1000
-pub const MAX_MESSAGE_PARTS: u64 = 100
-pub const MAX_TEXT_PART_BYTES: u64 = 1048576
+// Resource caps (API4): constructed values bypass the 1 MiB JSON
+// parse cap, and conversation validation scans prior tool-call ids
+// per part, so count and total bytes are bounded before that scan.
+// Oversized input fails validation/import/serialization closed
+// instead of costing quadratic time or unbounded memory.
+pub const MAX_CHAT_MESSAGES: u64 = 1000
+pub const MAX_MESSAGE_PARTS: u64 = 256
+pub const MAX_CHAT_TEXT_BYTES: u64 = 262144
+pub const MAX_TOOL_CALL_ID_BYTES: u64 = 256
+pub const MAX_TOOL_CALL_ARGUMENTS_BYTES: u64 = 1048576
+pub const MAX_IMAGE_URL_BYTES: u64 = 8192
+pub const MAX_MESSAGE_BYTES: u64 = 8388608
+pub const MAX_CONVERSATION_BYTES: u64 = 8388608
 
-fn push_validation_error(mut errors: Vec<str>, message: str) {
-    if errors.len() < MAX_VALIDATION_ERRORS {
-        errors.push(capped_display_text(message, 512))
-    } else if errors.len() == MAX_VALIDATION_ERRORS {
-        errors.push("too many validation errors (capped)")
+fn part_bytes(part: ContentPart) -> u64 {
+    match part {
+        .Text(t) => t.len(),
+        .Image { url, detail } => url.len() + detail.len(),
+        .ToolCall { id, name, arguments_json } =>
+            id.len() + name.len() + arguments_json.len(),
+        .ToolResult { tool_call_id, content, .. } =>
+            tool_call_id.len() + content.len(),
     }
 }
 
@@ -113,24 +125,19 @@ fn host_is_private(host: str) -> bool {
     } else {
         lowered
     }
-    // Any "localhost" label anywhere (localhost.evil.com,
-    // evil.localhost.com), mDNS ".local", and ".internal" names
-    // refuse: some resolvers/search-domain setups treat them as
-    // loopback or link-local regardless of registrable domain.
-    if h.is_empty() || h == "localhost" || h.ends_with(".localhost")
-        || h.starts_with("localhost.") || h.contains(".localhost.")
-        || h.ends_with(".local") || h.ends_with(".internal")
-        || h == "metadata" || h == "instance-data"
+    if h.len() > 253 || h.is_empty() || h == "localhost"
+        || h.ends_with(".localhost") || h.starts_with("localhost.")
+        || h.contains(".localhost.") || h.ends_with(".local")
+        || h.ends_with(".internal") || h == "metadata"
+        || h == "instance-data"
         || h == "metadata.google.internal"
         || h.ends_with(".metadata.google.internal") {
         return true
     }
     if h.contains(":") {
-        // IPv6 literal (no brackets), parsed canonically to binary
-        // groups first: malformed forms (::::, overlong groups,
-        // 0::1, ::ffff:127.0.0.1, 64:ff9b::a9fe:a9fe) are private,
-        // never public. Only global unicast 2000::/3 can be public,
-        // and even there the special-use blocks are not.
+        // IPv6 literal (no brackets). "::..." is loopback, compat,
+        // mapped, or SIIT space; only 2000::/3 can be public, and
+        // even there the special-use blocks are not.
         let groups = match parse_ipv6_groups(h) {
             .Some(g) => g,
             .None => return true,
@@ -235,7 +242,6 @@ fn ipv6_group_value(group: str) -> i64 {
     }
     value
 }
-
 
 // Canonical IPv6 literal (no brackets, no zone id) as 8 binary
 // groups, or .None when malformed: at most one "::" compression
@@ -363,37 +369,6 @@ fn parse_ipv6_groups(host: str) -> Option<Vec<i64>> {
 
 // Image URLs: https with a public host, or a capped data:image URI.
 // file:/http:/internal hosts are refused (SSRF / exfiltration).
-// Numeric TCP port, digits only, 1..=65535. Shared by every URL
-// helper in this package (ERR-011): :99999 and huge digit strings
-// refuse everywhere, not just in one scanner.
-fn valid_port_text(port: str) -> bool {
-    if port.is_empty() || port.len() > 5 { return false }
-    let value: u64 = 0
-    let i: u64 = 0
-    loop {
-        if i >= port.len() { break }
-        let b = port.byte(i)
-        if b < 48 || b > 57 { return false }
-        value = value * 10 + (b - 48).to_u64()
-        i = i + 1
-    }
-    value >= 1 && value <= 65535
-}
-
-// No raw space/control/DEL anywhere in a URL, path included: a
-// scanner that stops at the first "/" lets CR/LF ride along to a
-// downstream fetcher that splits requests on them (AI-01).
-fn url_has_no_controls(url: str) -> bool {
-    let i: u64 = 0
-    loop {
-        if i >= url.len() { break }
-        let b = url.byte(i)
-        if b <= 32 || b == 127 { return false }
-        i = i + 1
-    }
-    true
-}
-
 pub fn valid_image_url(url: str) -> bool {
     if url.starts_with("data:") {
         if url.len() > MAX_IMAGE_DATA_URI_BYTES { return false }
@@ -404,9 +379,6 @@ pub fn valid_image_url(url: str) -> bool {
         for prefix in prefixes {
             if url.starts_with(prefix) {
                 let payload = url[prefix.len()..url.len()].clone()
-                // Canonical base64: length a multiple of 4, padding
-                // only as the final one or two characters. "=" or
-                // "QQ" alone is not an image (BLOODSTACK-AI-06).
                 if payload.is_empty() || payload.len() % 4 != 0 {
                     return false
                 }
@@ -428,109 +400,22 @@ pub fn valid_image_url(url: str) -> bool {
         }
         return false
     }
-    if url.len() > 8192 || !url_has_no_controls(url) { return false }
-    if !url.starts_with("https://") || url.contains("\\") { return false }
-    let rest = url[8..url.len()].clone()
-    if rest.is_empty() || rest.contains("@") { return false }
-    let host_end = rest.len()
-    let i: u64 = 0
-    loop {
-        if i >= rest.len() { break }
-        let b = rest.byte(i)
-        if b == 47 || b == 63 || b == 35 { host_end = i; break }
-        i = i + 1
-    }
-    let authority = rest[0..host_end].clone()
-    if authority.is_empty() { return false }
-    // Bracket IPv6 literal, optional :port: parsed canonically and
-    // judged by binary range like every other SSRF helper here, so
-    // [0::1] / [::ffff:127.0.0.1] refuse and a global literal works.
-    if authority.starts_with("[") {
-        let close = authority.len()
-        let k: u64 = 0
-        loop {
-            if k >= authority.len() { break }
-            if authority.byte(k) == 93 { close = k; break }
-            k = k + 1
-        }
-        if close >= authority.len() { return false }
-        let literal = lower_ascii(authority[1..close].clone())
-        let tail = authority[close + 1..authority.len()].clone()
-        if !tail.is_empty() {
-            if !tail.starts_with(":") { return false }
-            if !valid_port_text(tail[1..tail.len()].clone()) {
-                return false
-            }
-        }
-        if parse_ipv6_groups(literal) is .None { return false }
-        return !host_is_private(literal)
-    }
-    // Optional numeric port, in range.
-    let host = authority.clone()
-    if authority.contains(":") {
-        let parts = authority.split(":")
-        if parts.len() != 2 { return false }
-        host = parts[0].clone()
-        if !valid_port_text(parts[1].clone()) { return false }
-    }
-    if host.len() > 253 { return false }
-    // DNS is case-insensitive and a trailing dot is the same host:
-    // LOCALHOST. / Metadata.Google.Internal. must not slip past.
-    let lowered = lower_ascii(host)
-    let bare = if lowered.ends_with(".") {
-        lowered[0..lowered.len() - 1].clone()
-    } else {
-        lowered
-    }
-    if bare.is_empty() || host_is_private(bare) { return false }
-    if !bare.contains(".") { return false }
-    // Labels: letters/digits/hyphen only (no %, _, hex/octal tricks).
-    // All-numeric dotted forms must be canonical public IPv4:
-    // 0177.0.0.1 and 0x7f.0.0.1 are loopback to many resolvers.
-    let all_numeric = true
-    for label in bare.split(".") {
-        if label.is_empty() || label.len() > 63 { return false }
-        if label.starts_with("-") || label.ends_with("-") { return false }
-        let label_numeric = true
-        let k: u64 = 0
-        loop {
-            if k >= label.len() { break }
-            let b = label.byte(k)
-            let digit = b >= 48 && b <= 57
-            let ok = digit || (b >= 97 && b <= 122) || b == 45
-            if !ok { return false }
-            if !digit { label_numeric = false }
-            k = k + 1
-        }
-        if !label_numeric { all_numeric = false }
-        if label_numeric && label.len() > 1 && label.starts_with("0") {
-            return false
-        }
-        if label.starts_with("0x") { return false }
-    }
-    // A numeric final label makes this an IP form, not a DNS name:
-    // every label must then be canonical decimal (checked above).
-    let labels = bare.split(".")
-    let last = labels[labels.len() - 1].clone()
-    let last_numeric = true
-    let lk: u64 = 0
-    loop {
-        if lk >= last.len() { break }
-        let b = last.byte(lk)
-        if b < 48 || b > 57 { last_numeric = false }
-        lk = lk + 1
-    }
-    if last_numeric && !all_numeric { return false }
-    if all_numeric {
-        let parts = bare.split(".")
-        if parts.len() != 4 { return false }
-        for part in parts {
-            let parsed: Option<i64> = try std.num.parse_i64(part)
-            let n = parsed ?? -1
-            if n < 0 || n > 255 { return false }
-        }
-    }
-    true
+    if url.len() > MAX_IMAGE_URL_BYTES { return false }
+    // Same strict public-https judgement as resource_link URIs:
+    // controls/space/backslash anywhere, malformed or control
+    // percent-escapes, userinfo, private/metadata/non-canonical
+    // hosts, and leading-zero/out-of-range ports all refuse.
+    // (The previous host-only scan let a raw ESC/space/%00 in the
+    // path through to a provider fetcher or a log line.)
+    valid_resource_uri(url)
+}
+
+// Tool-call ids are rendered into approval prompts, delimited
+// headers, and logs: no controls, ESC, bidi/format spoofing, or
+// surrounding whitespace, whatever provider minted them.
+fn valid_tool_call_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= MAX_TOOL_CALL_ID_BYTES
+        && id.trim() == id && escape_for_display(id) == id
 }
 
 pub fn system_message(text: str) -> Message {
@@ -549,8 +434,13 @@ pub fn assistant_message(text: str) -> Message {
 // parsed and re-encoded canonically, so equivalent argument objects
 // always produce the same text (and the same approval digest).
 pub fn assistant_tool_call(id: str, name: str, arguments_json: str) -> Result<Message, str> {
-    if id.is_empty() { return .Err("tool call id is empty") }
-    if !valid_tool_name(name) { return .Err("tool call name is invalid: ${escape_for_display(name)}") }
+    if !valid_tool_call_id(id) {
+        return .Err("tool call id is empty, oversized, or contains controls")
+    }
+    if arguments_json.len() > MAX_TOOL_CALL_ARGUMENTS_BYTES {
+        return .Err("tool call arguments exceed ${MAX_TOOL_CALL_ARGUMENTS_BYTES} bytes")
+    }
+    if !valid_tool_name(name) { return .Err("tool call name is invalid") }
     let args = match json_parse(arguments_json) {
         .Ok(v) => v,
         .Err(m) => return .Err("tool call arguments are not valid json: ${m}"),
@@ -565,7 +455,9 @@ pub fn assistant_tool_call(id: str, name: str, arguments_json: str) -> Result<Me
 }
 
 pub fn tool_result_message(tool_call_id: str, content: str, is_error: bool) -> Result<Message, str> {
-    if tool_call_id.is_empty() { return .Err("tool result id is empty") }
+    if !valid_tool_call_id(tool_call_id) {
+        return .Err("tool result id is empty, oversized, or contains controls")
+    }
     if content.len() > MAX_TOOL_RESULT_BYTES {
         return .Err("tool result exceeds ${MAX_TOOL_RESULT_BYTES} bytes")
     }
@@ -601,62 +493,72 @@ pub fn Message.tool_calls(msg: Message) -> Vec<ContentPart> {
 // an assistant turn, blank ids/names, non-object call arguments.
 pub fn Message.validate(msg: Message) -> Validation {
     let errors = Vec.new<str>()
-    if msg.parts.is_empty() { push_validation_error(mut errors, "message has no content parts") }
+    if msg.parts.is_empty() { errors.push("message has no content parts") }
     if msg.parts.len() > MAX_MESSAGE_PARTS {
-        push_validation_error(mut errors, "message exceeds ${MAX_MESSAGE_PARTS} content parts")
+        errors.push("message exceeds ${MAX_MESSAGE_PARTS} content parts")
+        return Validation { ok: false, errors }
+    }
+    let total_bytes: u64 = msg.name.len()
+    for part in msg.parts {
+        total_bytes = total_bytes + part_bytes(part)
+        if total_bytes > MAX_MESSAGE_BYTES {
+            errors.push("message exceeds ${MAX_MESSAGE_BYTES} bytes")
+            return Validation { ok: false, errors }
+        }
     }
     if !msg.name.is_empty() && !valid_tool_name(msg.name) {
-        push_validation_error(mut errors, "message name is invalid: ${escape_for_display(msg.name)}")
+        errors.push("message name is invalid")
     }
     for part in msg.parts {
         match part {
             .Text(t) => {
-                if t.is_empty() { push_validation_error(mut errors, "text part is empty") }
-                if t.len() > MAX_TEXT_PART_BYTES {
-                    push_validation_error(mut errors, "text part exceeds ${MAX_TEXT_PART_BYTES} bytes")
+                if t.is_empty() { errors.push("text part is empty") }
+                if t.len() > MAX_CHAT_TEXT_BYTES {
+                    errors.push("text part exceeds ${MAX_CHAT_TEXT_BYTES} bytes")
                 }
             },
             .Image { url, detail } => {
                 if !valid_image_url(url) {
-                    push_validation_error(mut errors, "image url must be https (public host) or a capped data:image uri")
+                    errors.push("image url must be https (public host) or a capped data:image uri")
                 }
                 if !(detail == "" || detail == "low" || detail == "high" || detail == "auto") {
-                    push_validation_error(mut errors, "image detail must be low, high, or auto: ${escape_for_display(detail)}")
+                    errors.push("image detail must be low, high, or auto")
                 }
                 if msg.role is .Tool || msg.role is .System {
-                    push_validation_error(mut errors, "image parts belong in user or assistant messages")
+                    errors.push("image parts belong in user or assistant messages")
                 }
             },
             .ToolCall { id, name, arguments_json } => {
                 if !(msg.role is .Assistant) {
-                    push_validation_error(mut errors, "tool calls belong in assistant messages")
+                    errors.push("tool calls belong in assistant messages")
                 }
-                if id.is_empty() || id.len() > 256 {
-                    push_validation_error(mut errors, "tool call id is empty or too long")
+                if !valid_tool_call_id(id) {
+                    errors.push("tool call id is empty, oversized, or contains controls")
                 }
-                if arguments_json.len() > MAX_JSON_BYTES {
-                    push_validation_error(mut errors, "tool call arguments exceed ${MAX_JSON_BYTES} bytes")
-                }
-                if !valid_tool_name(name) { push_validation_error(mut errors, "tool call name is invalid") }
-                let args = json_parse(arguments_json)
-                match args {
-                    .Ok(v) => {
-                        if !(v is .Obj(_)) {
-                            push_validation_error(mut errors, "tool call arguments must be a json object")
-                        }
-                    },
-                    .Err(m) => push_validation_error(mut errors, "tool call arguments are not valid json: ${m}"),
+                if !valid_tool_name(name) { errors.push("tool call name is invalid") }
+                if arguments_json.len() > MAX_TOOL_CALL_ARGUMENTS_BYTES {
+                    errors.push("tool call arguments exceed ${MAX_TOOL_CALL_ARGUMENTS_BYTES} bytes")
+                } else {
+                    let args = json_parse(arguments_json)
+                    match args {
+                        .Ok(v) => {
+                            if !(v is .Obj(_)) {
+                                errors.push("tool call arguments must be a json object")
+                            }
+                        },
+                        .Err(m) => errors.push("tool call arguments are not valid json: ${m}"),
+                    }
                 }
             },
             .ToolResult { tool_call_id, content, .. } => {
                 if !(msg.role is .Tool) {
-                    push_validation_error(mut errors, "tool results belong in tool messages")
+                    errors.push("tool results belong in tool messages")
                 }
-                if tool_call_id.is_empty() {
-                    push_validation_error(mut errors, "tool result id is empty")
+                if !valid_tool_call_id(tool_call_id) {
+                    errors.push("tool result id is empty, oversized, or contains controls")
                 }
                 if content.len() > MAX_TOOL_RESULT_BYTES {
-                    push_validation_error(mut errors, "tool result exceeds ${MAX_TOOL_RESULT_BYTES} bytes")
+                    errors.push("tool result exceeds ${MAX_TOOL_RESULT_BYTES} bytes")
                 }
             },
         }
@@ -670,31 +572,40 @@ pub fn Message.validate(msg: Message) -> Validation {
 // orphan or duplicate results.
 pub fn validate_conversation(messages: Vec<Message>) -> Validation {
     let errors = Vec.new<str>()
-    if messages.len() > MAX_CONVERSATION_MESSAGES {
-        push_validation_error(mut errors,
-            "conversation exceeds ${MAX_CONVERSATION_MESSAGES} messages")
+    if messages.len() > MAX_CHAT_MESSAGES {
+        errors.push("conversation exceeds ${MAX_CHAT_MESSAGES} messages")
         return Validation { ok: false, errors }
     }
-    // Sets, not Vec.contains: id bookkeeping is linear, not
-    // quadratic in the number of tool calls (BLOODSTACK-AI-04).
+    let total_bytes: u64 = 0
+    for msg in messages {
+        if msg.parts.len() > MAX_MESSAGE_PARTS {
+            errors.push("message exceeds ${MAX_MESSAGE_PARTS} content parts")
+            return Validation { ok: false, errors }
+        }
+        total_bytes = total_bytes + msg.name.len()
+        for part in msg.parts {
+            total_bytes = total_bytes + part_bytes(part)
+            if total_bytes > MAX_CONVERSATION_BYTES {
+                errors.push("conversation exceeds ${MAX_CONVERSATION_BYTES} bytes")
+                return Validation { ok: false, errors }
+            }
+        }
+    }
+    // Sets, not Vec.contains: 1000 messages x 256 parts is 256k
+    // ids, and a linear scan per id is the quadratic this replaces
+    // (51k ids already timed out a 30s test budget).
     let call_ids = std.Set.new<str>()
     let answered = std.Set.new<str>()
-    let total_parts: u64 = 0
     let seen_non_system = false
     let idx: u64 = 0
     for msg in messages {
-        total_parts = total_parts + msg.parts.len()
-        if total_parts > MAX_CONVERSATION_MESSAGES * MAX_MESSAGE_PARTS {
-            push_validation_error(mut errors, "conversation has too many content parts")
-            break
-        }
         let check = msg.validate()
         if !check.ok {
-            for e in check.errors { push_validation_error(mut errors, "message ${idx}: ${e}") }
+            for e in check.errors { errors.push("message ${idx}: ${e}") }
         }
         if msg.role is .System {
             if seen_non_system {
-                push_validation_error(mut errors, "message ${idx}: system message after conversation start")
+                errors.push("message ${idx}: system message after conversation start")
             }
         } else {
             seen_non_system = true
@@ -702,19 +613,25 @@ pub fn validate_conversation(messages: Vec<Message>) -> Validation {
         for part in msg.parts {
             match part {
                 .ToolCall { id, .. } => {
-                    if call_ids.contains(id) {
-                        push_validation_error(mut errors, "message ${idx}: duplicate tool call id: ${escape_for_display(id)}")
-                    } else {
-                        call_ids.insert(id.clone())
+                    // Oversized ids already failed validate above;
+                    // never scan or escape them here.
+                    if id.len() <= MAX_TOOL_CALL_ID_BYTES {
+                        if call_ids.contains(id) {
+                            errors.push("message ${idx}: duplicate tool call id: ${escape_for_display(id)}")
+                        } else {
+                            call_ids.insert(id.clone())
+                        }
                     }
                 },
                 .ToolResult { tool_call_id, .. } => {
-                    if !call_ids.contains(tool_call_id) {
-                        push_validation_error(mut errors, "message ${idx}: tool result without a prior call: ${escape_for_display(tool_call_id)}")
-                    } else if answered.contains(tool_call_id) {
-                        push_validation_error(mut errors, "message ${idx}: duplicate tool result for: ${escape_for_display(tool_call_id)}")
-                    } else {
-                        answered.insert(tool_call_id.clone())
+                    if tool_call_id.len() <= MAX_TOOL_CALL_ID_BYTES {
+                        if !call_ids.contains(tool_call_id) {
+                            errors.push("message ${idx}: tool result without a prior call: ${escape_for_display(tool_call_id)}")
+                        } else if answered.contains(tool_call_id) {
+                            errors.push("message ${idx}: duplicate tool result for: ${escape_for_display(tool_call_id)}")
+                        } else {
+                            answered.insert(tool_call_id.clone())
+                        }
                     }
                 },
                 _ => {},
@@ -903,6 +820,9 @@ fn message_from_json_mode(node: Json, trusted: bool) -> Result<Message, str> {
     let parts = Vec.new<ContentPart>()
     match parts_node ?? Json.Null {
         .Arr(items) => {
+            if items.len() > MAX_MESSAGE_PARTS {
+                return .Err("message exceeds ${MAX_MESSAGE_PARTS} content parts")
+            }
             for item in items {
                 let part = match part_from_json(item) {
                     .Ok(p) => p,
@@ -924,6 +844,9 @@ fn message_from_json_mode(node: Json, trusted: bool) -> Result<Message, str> {
         return .Err("invalid message: ${std.text.join(check.errors, "; ")}")
     }
     if trusted { return .Ok(msg) }
+    // An untrusted transcript does not get to name its speaker:
+    // role=user with name=system is a prompt-injection costume.
+    msg.name = ""
     // Downgrade privileged turns to delimited user data.
     let has_tool_call = false
     for part in msg.parts {
@@ -961,6 +884,9 @@ fn messages_from_json_mode(text: str, trusted: bool) -> Result<Vec<Message>, str
     }
     match root {
         .Arr(items) => {
+            if items.len() > MAX_CHAT_MESSAGES {
+                return .Err("conversation exceeds ${MAX_CHAT_MESSAGES} messages")
+            }
             let out = Vec.new<Message>()
             for item in items {
                 let msg = match message_from_json_mode(item, trusted) {

@@ -5,25 +5,90 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-- Audit hardening BLOODSTACK-AI-01..06 (2026-12-31): canonical
-  binary IPv6 SSRF parsing shared by image-URL, scoped-host, and
-  `resource_link` checks (mapped/NAT64/6to4/CGNAT/hex/octal and
-  any `localhost` label, `.local`/`.internal` refuse; ports and
-  URL controls checked everywhere); constructed invalid JSON
-  numbers can no longer inject canonical/wire text
-  (`json_canonical_checked`, empty wire on refusal, empty pin
-  digest); scoped path prefix `/`, unicode separators, and bad
-  JSON-pointer escapes refuse, array pointers resolve; schema
-  step budget charges quadratic scans and conversation/eval
-  aggregates are capped; schema/descriptor pin digests bind the
-  pin name (legacy schema pins must be re-pinned), MAC/digest
-  comparison is constant-time, delimited untrusted fields are
-  injective and literal `\\x0a` no longer forges a newline;
-  JSON-RPC ids compare exactly as u64, request-id exhaustion and
-  approval expiry saturate/refuse instead of trapping, policy
-  fingerprints are length-prefixed (v2), and data-URI base64
-  padding is canonical. CI actions are SHA-pinned on
-  ubuntu-24.04 with Blood 0.0.28 checksum verification.
+- Provider client + MCP resources/prompts (honest-limit lane):
+  `ProviderClient` for OpenAI-compatible chat completions over a
+  caller transport envelope (keys never enter the package; https
+  public host or opted-in http loopback only), strict fail-closed
+  response parsing, incremental `SseParser` + `chat_stream`
+  aggregation (truncated/hostile streams refuse, never partial
+  success), and `MockProvider` for local tests. MCP
+  `resources/list`, `resources/templates/list`, `resources/read`,
+  `prompts/list`, `prompts/get` with capability gating, pagination
+  caps/cycle refusal, hostile-URI and argument validation before
+  transport, untrusted wrapping, and audit records. Sampling,
+  elicitation, resource subscriptions, and prompt completion remain
+  unimplemented. 15 tests added (137 total).
+
+- Main integration (ERR-002): merged main de00a2c (v0.1.1, Blood
+  0.0.29) into hardening/qc-pass and restored the main differential
+  fixes the branch snapshot had lost (chat/policy/mock caps,
+  scoped-host https/default-port/no-userinfo pin, strict embedded
+  resource/mime/base64, Set-linear pin/conversation matching),
+  while keeping the branch audit fixes BLOODSTACK-AI-01..06
+  (canonical IPv6 SSRF parsing, localhost-label refusal,
+  json_canonical_checked wire refusal, scoped prefix/pointer/
+  unicode-separator rules, schema step-budget charging, pin
+  name-binding + constant-time compare, length-prefixed policy
+  fingerprint v2, exact u64 JSON-RPC ids, request-id exhaustion).
+  Where they conflicted, the stricter main rule won (host
+  pre-approval still pins the default https port). CI keeps the
+  branch SHA-pinned checkout on ubuntu-24.04 with the main Blood
+  0.0.29 installer. 122 tests green on Blood 0.0.29.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.0] - 2026-12-31
+
+- SSRF fetcher-contract fix (ai/mcp): `valid_resource_uri` (and
+  image URLs through it) now refuses internal/reserved namespaces
+  (`.local`, `.internal`, `.home.arpa`, `.onion`, ...) and names
+  embedding a private IPv4 address (`127.0.0.1.nip.io`,
+  `127-0-0-1.sslip.io`), which previously passed as public https.
+  New `valid_resolved_address` / `fetcher_hop_ok` /
+  `valid_redirect_hop` (+ `MAX_FETCH_REDIRECT_HOPS`) give fetchers
+  the DNS-rebinding/redirect contract: every hop's resolved
+  addresses must all be canonical public literals (empty/mixed
+  refuses, IP-literal hosts must resolve to themselves), redirects
+  are revalidated with no http downgrade or scheme-relative
+  target, capped at 5 hops; connect to a validated address,
+  never re-resolve. 3 differential tests added (116 total).
+
+- Differential residual fix (MCP/chat, breaking where noted):
+  scoped-host pre-approval now pins https + default port + no
+  userinfo (http, `:8443`, and credential-bearing URLs downgrade
+  to fresh approval); a JSON-RPC response carrying
+  `method`/`params` or a batch array never satisfies a pending
+  id; embedded `resource` content is strictly shaped (safe URI,
+  token mimeType, exactly one of text/blob, text counts against
+  the result-text cap) so it cannot bypass the `resource_link`
+  public-https rule, image/audio require canonical base64 and
+  token mime types (no `image/svg+xml`), and resource-link
+  display fields are capped/control-free; tool descriptions and
+  server name/version are stored display-escaped and capped
+  (titles 1024, identity 256, descriptor/initialize 131072
+  bytes); chat image URLs use the strict resource-URI judgement
+  (path controls refused), tool-call ids and approval nonces
+  refuse controls, untrusted chat imports lose their speaker
+  name, and conversation/pin/tool matching is Set/Map-linear
+  instead of quadratic (51k tool-call ids previously timed out
+  at 30s); schema/pin error text is escaped and size-capped.
+  12 named differential regression tests added (113 total).
+
+- API4 cap fix (chat/policy/mock): conversations capped at 1000
+  messages / 256 parts / 256 KiB text / 256-byte tool-call ids /
+  8 KiB https image URLs / 8 MiB per message and conversation,
+  refused before the quadratic tool-call-id scan; policy name
+  lists capped at 10000 valid names, scoped rules at 256 with
+  capped fields, fingerprint sorting and scoped-pointer coverage
+  no longer quadratic (sort + binary search), oversized policies
+  deny in `decide` even without `validate_policy`; `MockServer`
+  routes/needles/responses/requests/recorded log capped, empty
+  needles refused. Three negative regression tests added
+  (94 total).
 
 - Audit/cap fix (API4 residual): audit record fields are
   size-capped (event 64, tool/digest 128, detail 1024 bytes,
@@ -113,8 +178,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
-
-## [0.1.0] - 2026-12-31
 
 ### Added
 

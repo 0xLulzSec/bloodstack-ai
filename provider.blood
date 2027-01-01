@@ -1,0 +1,1172 @@
+namespace bloodstack_ai
+
+// Provider client for OpenAI-compatible chat completions, plus an
+// incremental Server-Sent Events (SSE) streaming parser.
+//
+// This package still performs no network I/O of its own (caps: []):
+// the caller supplies a transport closure. The closure receives one
+// canonical JSON envelope as text:
+//
+//   {"body":{...chat completions request...},
+//    "method":"POST","url":"https://host/v1/chat/completions"}
+//
+// and returns the response body as text (the JSON document for
+// `chat`, the full SSE body for `chat_stream`). The transport owns
+// the socket, TLS, deadline/cancellation, and the Authorization
+// header: API keys never enter this package, are never stored in
+// ProviderConfig, and can therefore never leak into a request
+// envelope, an audit record, or a mock's recorded requests. A real
+// streaming transport that receives bytes incrementally should feed
+// them to `SseParser.feed` as they arrive and forward each event;
+// `chat_stream` is the convenience form for transports that return
+// the whole SSE body (including MockProvider in tests).
+//
+// Everything provider-supplied is untrusted and parsed fail-closed:
+// unknown finish reasons, malformed tool calls, non-object tool
+// arguments, oversized bodies/streams, data after [DONE], and a
+// stream that ends without [DONE] are all errors, never partial
+// successes. Assistant text is returned as a Message with
+// provenance "provider-untrusted"; tool calls in it still need the
+// MCP approval gate before anything runs.
+
+pub const MAX_PROVIDER_MODEL_BYTES: u64 = 256
+pub const MAX_PROVIDER_BASE_URL_BYTES: u64 = 2048
+pub const MAX_PROVIDER_TOOLS_BYTES: u64 = 262144
+pub const MAX_PROVIDER_CHOICES: u64 = 16
+pub const MAX_STREAM_TOOL_CALLS: u64 = 128
+
+pub struct ProviderConfig {
+    // e.g. "https://api.example.com/v1". Https on a public host
+    // only, unless allow_http_loopback is set for a local mock/dev
+    // server (http://127.0.0.1:PORT, http://localhost:PORT, or
+    // http://[::1]:PORT). No userinfo, query, or fragment: a base
+    // URL must never smuggle credentials or parameters.
+    base_url: str = "",
+    model: str = "",
+    allow_http_loopback: bool = false,
+    max_response_bytes: u64 = 1048576,
+    max_stream_bytes: u64 = 4194304,
+    max_stream_events: u64 = 10000,
+    // Aggregate cap on streamed/returned assistant text and tool
+    // argument bytes retained in the aggregated response.
+    max_text_bytes: u64 = 262144,
+}
+
+pub struct ChatRequest {
+    // Empty = ProviderConfig.model.
+    model: str = "",
+    messages: Vec<Message> = [],
+    // 0 = omit (provider default).
+    max_tokens: u64 = 0,
+    // Temperature x1000, 0..=2000. .None = omit. An integer milli
+    // value keeps request building exact; no float lexeme is ever
+    // constructed from caller input.
+    temperature_milli: Option<u64> = .None,
+    // Canonical JSON array of provider tool definitions, "" = omit.
+    // Parsed and re-encoded canonically; must be an array of
+    // objects each carrying a valid function name.
+    tools_json: str = "",
+    // "", "auto", "none", or "required".
+    tool_choice: str = "",
+}
+
+pub struct ChatResponse {
+    id: str = "",
+    model: str = "",
+    // Assistant turn; provenance "provider-untrusted".
+    message: Message = Message { role: .Assistant, parts: [] },
+    finish_reason: str = "",
+    usage: Usage = Usage {},
+    usage_present: bool = false,
+    // Canonical JSON of the whole response document; "" for a
+    // streamed response (there is no single document).
+    raw_json: str = "",
+}
+
+pub struct ProviderClient {
+    config: ProviderConfig = ProviderConfig {},
+}
+
+fn valid_model_name(model: str) -> bool {
+    if model.is_empty() || model.len() > MAX_PROVIDER_MODEL_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= model.len() { break }
+        let b = model.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 95 || b == 45
+            || b == 46 || b == 47 || b == 58
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn provider_base_ok(config: ProviderConfig) -> bool {
+    let url = config.base_url
+    if url.is_empty() || url.len() > MAX_PROVIDER_BASE_URL_BYTES {
+        return false
+    }
+    if url.contains("?") || url.contains("#") || url.contains("\\") {
+        return false
+    }
+    if !url_has_no_controls(url) { return false }
+    if url.starts_with("https://") {
+        // Same strict public-https judgement as resource URIs,
+        // applied to a URL with a path so the authority is judged
+        // in context. Userinfo in the authority refuses there.
+        return valid_resource_uri("${url}/chat/completions")
+    }
+    if config.allow_http_loopback && url.starts_with("http://") {
+        let rest = url[7..url.len()].clone()
+        let host_end = rest.len()
+        let i: u64 = 0
+        loop {
+            if i >= rest.len() { break }
+            if rest.byte(i) == 47 { host_end = i; break }
+            i = i + 1
+        }
+        let authority = rest[0..host_end].clone()
+        if authority.contains("@") { return false }
+        let host = authority.clone()
+        if authority.starts_with("[") {
+            if !authority.starts_with("[::1]") { return false }
+            let tail = authority[5..authority.len()].clone()
+            if tail.is_empty() { return true }
+            return tail.starts_with(":")
+                && valid_port_text(tail[1..tail.len()].clone())
+        }
+        if authority.contains(":") {
+            let parts = authority.split(":")
+            if parts.len() != 2 { return false }
+            host = parts[0].clone()
+            if !valid_port_text(parts[1].clone()) { return false }
+        }
+        return host == "localhost" || host == "127.0.0.1"
+    }
+    false
+}
+
+pub fn ProviderClient.new(config: ProviderConfig) -> Result<ProviderClient, str> {
+    if !valid_model_name(config.model) {
+        return .Err("provider model name is invalid")
+    }
+    if !provider_base_ok(config) {
+        return .Err("provider base_url must be https on a public host (or http loopback with allow_http_loopback), without userinfo, query, or fragment")
+    }
+    if config.max_response_bytes == 0 || config.max_stream_bytes == 0
+        || config.max_stream_events == 0 || config.max_text_bytes == 0 {
+        return .Err("provider byte/event caps must be positive (fail closed)")
+    }
+    .Ok(ProviderClient { config: config.clone() })
+}
+
+pub fn ProviderClient.endpoint(client: ProviderClient) -> str {
+    let base = client.config.base_url
+    if base.ends_with("/") {
+        "${base[0..base.len() - 1].clone()}/chat/completions"
+    } else {
+        "${base}/chat/completions"
+    }
+}
+
+fn provider_message_json(msg: Message) -> Result<Json, str> {
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push(("role", json_str(msg.role.name())))
+    if msg.role is .Tool {
+        for part in msg.parts {
+            match part {
+                .ToolResult { tool_call_id, content, .. } => {
+                    pairs.push(("tool_call_id", json_str(tool_call_id)))
+                    pairs.push(("content", json_str(content)))
+                    return .Ok(json_obj(pairs))
+                },
+                _ => {},
+            }
+        }
+        return .Err("tool message has no tool result part")
+    }
+    let tool_calls = Vec.new<Json>()
+    let content_parts = Vec.new<Json>()
+    let text_only = true
+    let joined_text = ""
+    for part in msg.parts {
+        match part {
+            .Text(t) => {
+                content_parts.push(json_obj([
+                    ("type", json_str("text")),
+                    ("text", json_str(t)),
+                ]))
+                if !joined_text.is_empty() { joined_text.push("\n") }
+                joined_text.push(t)
+            },
+            .Image { url, detail } => {
+                text_only = false
+                let image_url = Vec.new<(str, Json)>()
+                image_url.push(("url", json_str(url)))
+                if !detail.is_empty() {
+                    image_url.push(("detail", json_str(detail)))
+                }
+                content_parts.push(json_obj([
+                    ("type", json_str("image_url")),
+                    ("image_url", json_obj(image_url)),
+                ]))
+            },
+            .ToolCall { id, name, arguments_json } => {
+                let args = match json_parse(arguments_json) {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err("tool call arguments are not valid json: ${m}"),
+                }
+                if !(args is .Obj(_)) {
+                    return .Err("tool call arguments must be a json object")
+                }
+                tool_calls.push(json_obj([
+                    ("id", json_str(id)),
+                    ("type", json_str("function")),
+                    ("function", json_obj([
+                        ("name", json_str(name)),
+                        ("arguments", json_str(json_canonical(args))),
+                    ])),
+                ]))
+            },
+            .ToolResult { .. } => {
+                return .Err("tool result part outside a tool message")
+            },
+        }
+    }
+    if !tool_calls.is_empty() {
+        if joined_text.is_empty() {
+            pairs.push(("content", Json.Null))
+        } else {
+            pairs.push(("content", json_str(joined_text)))
+        }
+        pairs.push(("tool_calls", Json.Arr(tool_calls)))
+    } else if text_only {
+        pairs.push(("content", json_str(joined_text)))
+    } else {
+        pairs.push(("content", Json.Arr(content_parts)))
+    }
+    if !msg.name.is_empty() {
+        pairs.push(("name", json_str(msg.name)))
+    }
+    .Ok(json_obj(pairs))
+}
+
+fn provider_tools_json(text: str) -> Result<Json, str> {
+    if text.len() > MAX_PROVIDER_TOOLS_BYTES {
+        return .Err("provider tools_json exceeds ${MAX_PROVIDER_TOOLS_BYTES} bytes")
+    }
+    let parsed = match json_parse(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("provider tools_json is not valid json: ${m}"),
+    }
+    match parsed {
+        .Arr(items) => {
+            if items.is_empty() || items.len() > 256 {
+                return .Err("provider tools_json must hold 1..=256 tools")
+            }
+            for item in items {
+                if !(item is .Obj(_)) {
+                    return .Err("provider tool definition must be an object")
+                }
+                let kind = item.get("type")
+                if kind is .Some(k) && (k.as_str() ?? "") != "function" {
+                    return .Err("provider tool type must be function")
+                }
+                let function_node = item.get("function")
+                if function_node is .None
+                    || !((function_node ?? Json.Null) is .Obj(_)) {
+                    return .Err("provider tool needs a function object")
+                }
+                let name_node = (function_node ?? Json.Null).get("name")
+                let name = if name_node is .Some(n) {
+                    n.as_str() ?? ""
+                } else { "" }
+                if !valid_tool_name(name) {
+                    return .Err("provider tool function name is invalid")
+                }
+            }
+            .Ok(parsed)
+        },
+        _ => .Err("provider tools_json must be a json array"),
+    }
+}
+
+// The exact request envelope a transport will receive. Exposed so
+// callers and tests can assert what would be sent without sending.
+pub fn ProviderClient.build_envelope(
+    client: ProviderClient,
+    request: ChatRequest,
+    stream: bool,
+) -> Result<str, str> {
+    let model = if request.model.is_empty() {
+        client.config.model.clone()
+    } else {
+        request.model.clone()
+    }
+    if !valid_model_name(model) {
+        return .Err("provider model name is invalid")
+    }
+    if request.messages.is_empty() {
+        return .Err("chat request has no messages")
+    }
+    let check = validate_conversation(request.messages)
+    if !check.ok {
+        return .Err("invalid conversation: ${std.text.join(check.errors, "; ")}")
+    }
+    let messages = Vec.new<Json>()
+    for msg in request.messages {
+        let node = match provider_message_json(msg) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        messages.push(node)
+    }
+    let body = Vec.new<(str, Json)>()
+    body.push(("model", json_str(model)))
+    body.push(("messages", Json.Arr(messages)))
+    body.push(("stream", json_bool(stream)))
+    if stream {
+        body.push(("stream_options", json_obj([
+            ("include_usage", json_bool(true)),
+        ])))
+    }
+    if request.max_tokens > 0 {
+        if request.max_tokens > 1048576 {
+            return .Err("chat request max_tokens exceeds 1048576")
+        }
+        body.push(("max_tokens", json_u64(request.max_tokens)))
+    }
+    if request.temperature_milli is .Some(milli) {
+        if milli > 2000 {
+            return .Err("chat request temperature_milli exceeds 2000")
+        }
+        let whole = milli / 1000
+        let frac = milli % 1000
+        let lexeme = if frac == 0 {
+            "${whole}"
+        } else if frac % 100 == 0 {
+            "${whole}.${frac / 100}"
+        } else if frac % 10 == 0 {
+            "${whole}.${frac / 10}"
+        } else {
+            "${whole}.${frac}"
+        }
+        body.push(("temperature", Json.Num(lexeme)))
+    }
+    if !request.tools_json.is_empty() {
+        let tools = match provider_tools_json(request.tools_json) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        body.push(("tools", tools))
+    }
+    if !request.tool_choice.is_empty() {
+        if !(request.tool_choice == "auto"
+            || request.tool_choice == "none"
+            || request.tool_choice == "required") {
+            return .Err("chat request tool_choice must be auto, none, or required")
+        }
+        if request.tools_json.is_empty() {
+            return .Err("chat request tool_choice needs tools_json")
+        }
+        body.push(("tool_choice", json_str(request.tool_choice)))
+    }
+    let envelope = json_obj([
+        ("method", json_str("POST")),
+        ("url", json_str(client.endpoint())),
+        ("body", json_obj(body)),
+    ])
+    json_canonical_checked(envelope)
+}
+
+fn provider_error_text(root: Json) -> str {
+    let error_node = root.get("error")
+    if error_node is .None { return "" }
+    let error = error_node ?? Json.Null
+    if error is .Obj(_) {
+        let message_node = error.get("message")
+        if message_node is .Some(m) && m.as_str() is .Some(_) {
+            return safe_error_text(m.as_str() ?? "")
+        }
+        return "provider returned an error object without a message"
+    }
+    if error.as_str() is .Some(_) {
+        return safe_error_text(error.as_str() ?? "")
+    }
+    "provider returned a malformed error field"
+}
+
+fn parse_usage(node: Json) -> Result<Usage, str> {
+    if !(node is .Obj(_)) {
+        return .Err("provider usage must be an object")
+    }
+    let prompt = node.get("prompt_tokens")
+    let completion = node.get("completion_tokens")
+    if prompt is .None || completion is .None {
+        return .Err("provider usage needs prompt_tokens and completion_tokens")
+    }
+    let prompt_value = (prompt ?? Json.Null).as_u64()
+    let completion_value = (completion ?? Json.Null).as_u64()
+    if prompt_value is .None || completion_value is .None {
+        return .Err("provider usage tokens must be unsigned integers")
+    }
+    .Ok(Usage {
+        input_tokens: prompt_value ?? 0,
+        output_tokens: completion_value ?? 0,
+    })
+}
+
+fn valid_finish_reason(reason: str) -> bool {
+    reason == "stop" || reason == "length" || reason == "tool_calls"
+        || reason == "content_filter" || reason == "function_call"
+}
+
+fn parse_provider_tool_calls(
+    node: Json,
+    max_text_bytes: u64,
+) -> Result<Vec<ContentPart>, str> {
+    let parts = Vec.new<ContentPart>()
+    match node {
+        .Arr(items) => {
+            if items.len() > MAX_STREAM_TOOL_CALLS {
+                return .Err("provider returned too many tool calls")
+            }
+            let seen_ids = std.Set.new<str>()
+            for item in items {
+                if !(item is .Obj(_)) {
+                    return .Err("provider tool call must be an object")
+                }
+                let id_node = item.get("id")
+                let id = if id_node is .Some(n) { n.as_str() ?? "" } else { "" }
+                if id.is_empty() || id.len() > 256
+                    || escape_for_display(id) != id {
+                    return .Err("provider tool call id is invalid")
+                }
+                if seen_ids.contains(id) {
+                    return .Err("provider returned duplicate tool call id")
+                }
+                seen_ids.insert(id.clone())
+                let kind_node = item.get("type")
+                if kind_node is .Some(k) && (k.as_str() ?? "") != "function" {
+                    return .Err("provider tool call type must be function")
+                }
+                let function_node = item.get("function")
+                if function_node is .None
+                    || !((function_node ?? Json.Null) is .Obj(_)) {
+                    return .Err("provider tool call needs a function object")
+                }
+                let function = function_node ?? Json.Null
+                let name_node = function.get("name")
+                let name = if name_node is .Some(n) {
+                    n.as_str() ?? ""
+                } else { "" }
+                if !valid_tool_name(name) {
+                    return .Err("provider tool call name is invalid")
+                }
+                let args_node = function.get("arguments")
+                let args_text = if args_node is .Some(n) {
+                    n.as_str() ?? ""
+                } else { "" }
+                if args_node is .None || (args_node ?? Json.Null).as_str() is .None {
+                    return .Err("provider tool call arguments must be a string")
+                }
+                if args_text.len() > max_text_bytes {
+                    return .Err("provider tool call arguments exceed byte cap")
+                }
+                let args = match json_parse(args_text) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("provider tool call arguments are not valid json"),
+                }
+                if !(args is .Obj(_)) {
+                    return .Err("provider tool call arguments must be a json object")
+                }
+                parts.push(.ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments_json: json_canonical(args),
+                })
+            }
+            .Ok(parts)
+        },
+        _ => .Err("provider tool_calls must be an array"),
+    }
+}
+
+fn parse_chat_response(
+    client: ProviderClient,
+    text: str,
+) -> Result<ChatResponse, str> {
+    if text.len() > client.config.max_response_bytes {
+        return .Err("provider response exceeds ${client.config.max_response_bytes} bytes")
+    }
+    let root = match json_parse(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("provider response is not valid json: ${m}"),
+    }
+    if !(root is .Obj(_)) {
+        return .Err("provider response must be a json object")
+    }
+    let error_text = provider_error_text(root)
+    if !error_text.is_empty() {
+        return .Err("provider error: ${error_text}")
+    }
+    let id_node = root.get("id")
+    let id = if id_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    if id_node is .Some(n) && n.as_str() is .None {
+        return .Err("provider response id must be a string")
+    }
+    if id.len() > 256 || escape_for_display(id) != id {
+        return .Err("provider response id is invalid")
+    }
+    let model_node = root.get("model")
+    let model = if model_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    if model_node is .Some(n) && n.as_str() is .None {
+        return .Err("provider response model must be a string")
+    }
+    if !model.is_empty() && !valid_model_name(model) {
+        return .Err("provider response model is invalid")
+    }
+    let choices_node = root.get("choices")
+    if choices_node is .None {
+        return .Err("provider response has no choices")
+    }
+    let choice = Json.Null
+    match choices_node ?? Json.Null {
+        .Arr(items) => {
+            if items.is_empty() || items.len() > MAX_PROVIDER_CHOICES {
+                return .Err("provider response choices must hold 1..=${MAX_PROVIDER_CHOICES} entries")
+            }
+            choice = items[0].clone()
+        },
+        _ => return .Err("provider response choices must be an array"),
+    }
+    if !(choice is .Obj(_)) {
+        return .Err("provider choice must be an object")
+    }
+    let index_node = choice.get("index")
+    if index_node is .Some(n) {
+        let index = n.as_u64()
+        if index is .None || (index ?? 1) != 0 {
+            return .Err("provider first choice index must be 0")
+        }
+    }
+    let finish_node = choice.get("finish_reason")
+    let finish = if finish_node is .Some(n) { n.as_str() ?? "" } else { "" }
+    if !valid_finish_reason(finish) {
+        return .Err("provider finish_reason is missing or unknown: ${escape_for_display(finish)}")
+    }
+    let message_node = choice.get("message")
+    if message_node is .None
+        || !((message_node ?? Json.Null) is .Obj(_)) {
+        return .Err("provider choice needs a message object")
+    }
+    let message = message_node ?? Json.Null
+    let role_node = message.get("role")
+    if role_node is .Some(n) && (n.as_str() ?? "") != "assistant" {
+        return .Err("provider message role must be assistant")
+    }
+    let parts = Vec.new<ContentPart>()
+    let content_node = message.get("content")
+    if content_node is .Some(c) {
+        if c is .Null {
+        } else if c.as_str() is .Some(_) {
+            let content = c.as_str() ?? ""
+            if content.len() > client.config.max_text_bytes {
+                return .Err("provider message text exceeds byte cap")
+            }
+            if !content.is_empty() {
+                parts.push(.Text(content))
+            }
+        } else {
+            return .Err("provider message content must be a string or null")
+        }
+    }
+    let tool_calls_node = message.get("tool_calls")
+    if tool_calls_node is .Some(tc) {
+        let calls = match parse_provider_tool_calls(
+            tc, client.config.max_text_bytes) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        for call in calls { parts.push(call.clone()) }
+    }
+    if parts.is_empty() {
+        return .Err("provider message has neither text nor tool calls")
+    }
+    if finish == "tool_calls" && tool_calls_node is .None {
+        return .Err("provider finish_reason tool_calls without tool_calls")
+    }
+    let usage = Usage {}
+    let usage_present = false
+    let usage_node = root.get("usage")
+    if usage_node is .Some(u) {
+        if !(u is .Null) {
+            usage = match parse_usage(u) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            usage_present = true
+        }
+    }
+    .Ok(ChatResponse {
+        id,
+        model,
+        message: Message {
+            role: .Assistant,
+            parts,
+            provenance: "provider-untrusted",
+        },
+        finish_reason: finish,
+        usage,
+        usage_present,
+        raw_json: json_canonical(root),
+    })
+}
+
+pub fn ProviderClient.chat(
+    client: ProviderClient,
+    transport: (str) -> Result<str, str>,
+    request: ChatRequest,
+) -> Result<ChatResponse, str> {
+    let envelope = match client.build_envelope(request, false) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let reply = match transport(envelope) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("provider transport failed: ${safe_error_text(m)}"),
+    }
+    parse_chat_response(client, reply)
+}
+
+// ---------- streaming (SSE) ----------
+
+pub struct StreamEvent {
+    // "text", "tool_call", "finish", or "usage".
+    kind: str = "",
+    text_delta: str = "",
+    tool_index: u64 = 0,
+    tool_id: str = "",
+    tool_name: str = "",
+    arguments_delta: str = "",
+    finish_reason: str = "",
+    usage: Usage = Usage {},
+}
+
+pub struct SseParser {
+    buffer: str = "",
+    data_lines: Vec<str> = [],
+    done: bool = false,
+    failed: bool = false,
+    bytes_seen: u64 = 0,
+    events_seen: u64 = 0,
+    max_stream_bytes: u64 = 4194304,
+    max_stream_events: u64 = 10000,
+    max_text_bytes: u64 = 262144,
+}
+
+pub fn SseParser.new(config: ProviderConfig) -> SseParser {
+    SseParser {
+        max_stream_bytes: config.max_stream_bytes,
+        max_stream_events: config.max_stream_events,
+        max_text_bytes: config.max_text_bytes,
+    }
+}
+
+fn sse_chunk_events(
+    parser: SseParser,
+    payload: str,
+) -> Result<Vec<StreamEvent>, str> {
+    let root = match json_parse(payload) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("stream chunk is not valid json: ${m}"),
+    }
+    if !(root is .Obj(_)) {
+        return .Err("stream chunk must be a json object")
+    }
+    let error_text = provider_error_text(root)
+    if !error_text.is_empty() {
+        return .Err("provider stream error: ${error_text}")
+    }
+    let events = Vec.new<StreamEvent>()
+    let choices_node = root.get("choices")
+    if choices_node is .None {
+        return .Err("stream chunk has no choices")
+    }
+    match choices_node ?? Json.Null {
+        .Arr(items) => {
+            if items.len() > MAX_PROVIDER_CHOICES {
+                return .Err("stream chunk has too many choices")
+            }
+            for choice in items {
+                if !(choice is .Obj(_)) {
+                    return .Err("stream choice must be an object")
+                }
+                let index_node = choice.get("index")
+                if index_node is .Some(n) {
+                    let index = n.as_u64()
+                    if index is .None || (index ?? 1) != 0 {
+                        return .Err("stream choice index must be 0")
+                    }
+                }
+                let delta_node = choice.get("delta")
+                if delta_node is .Some(d) && !(d is .Obj(_)) {
+                    return .Err("stream delta must be an object")
+                }
+                let delta = if delta_node is .Some(d) { d } else { Json.Null }
+                let role_node = delta.get("role")
+                if role_node is .Some(n)
+                    && (n.as_str() ?? "") != "assistant" {
+                    return .Err("stream delta role must be assistant")
+                }
+                let content_node = delta.get("content")
+                if content_node is .Some(c) && !(c is .Null) {
+                    if c.as_str() is .None {
+                        return .Err("stream delta content must be a string")
+                    }
+                    let text = c.as_str() ?? ""
+                    if text.len() > parser.max_text_bytes {
+                        return .Err("stream text delta exceeds byte cap")
+                    }
+                    if !text.is_empty() {
+                        events.push(StreamEvent {
+                            kind: "text",
+                            text_delta: text,
+                        })
+                    }
+                }
+                let tool_calls_node = delta.get("tool_calls")
+                if tool_calls_node is .Some(tc) {
+                    match tc {
+                        .Arr(calls) => {
+                            if calls.len() > MAX_STREAM_TOOL_CALLS {
+                                return .Err("stream chunk has too many tool calls")
+                            }
+                            for call in calls {
+                                if !(call is .Obj(_)) {
+                                    return .Err("stream tool call must be an object")
+                                }
+                                let call_index_node = call.get("index")
+                                let call_index = if call_index_node is .Some(n) {
+                                    n.as_u64()
+                                } else { Option<u64>.None }
+                                if call_index is .None
+                                    || (call_index ?? 0) >= MAX_STREAM_TOOL_CALLS {
+                                    return .Err("stream tool call index is invalid")
+                                }
+                                let id_node = call.get("id")
+                                let id = if id_node is .Some(n) {
+                                    n.as_str() ?? ""
+                                } else { "" }
+                                if id_node is .Some(n)
+                                    && n.as_str() is .None {
+                                    return .Err("stream tool call id must be a string")
+                                }
+                                if id.len() > 256
+                                    || escape_for_display(id) != id {
+                                    return .Err("stream tool call id is invalid")
+                                }
+                                let kind_node = call.get("type")
+                                if kind_node is .Some(k)
+                                    && (k.as_str() ?? "") != "function" {
+                                    return .Err("stream tool call type must be function")
+                                }
+                                let name = ""
+                                let arguments_delta = ""
+                                let function_node = call.get("function")
+                                if function_node is .Some(f) {
+                                    if !(f is .Obj(_)) {
+                                        return .Err("stream tool call function must be an object")
+                                    }
+                                    let name_node = f.get("name")
+                                    if name_node is .Some(n) {
+                                        if n.as_str() is .None {
+                                            return .Err("stream tool call name must be a string")
+                                        }
+                                        name = n.as_str() ?? ""
+                                        if !name.is_empty()
+                                            && !valid_tool_name(name) {
+                                            return .Err("stream tool call name is invalid")
+                                        }
+                                    }
+                                    let args_node = f.get("arguments")
+                                    if args_node is .Some(n) {
+                                        if n.as_str() is .None {
+                                            return .Err("stream tool call arguments must be a string")
+                                        }
+                                        arguments_delta = n.as_str() ?? ""
+                                        if arguments_delta.len()
+                                            > parser.max_text_bytes {
+                                            return .Err("stream tool arguments delta exceeds byte cap")
+                                        }
+                                    }
+                                }
+                                events.push(StreamEvent {
+                                    kind: "tool_call",
+                                    tool_index: call_index ?? 0,
+                                    tool_id: id,
+                                    tool_name: name,
+                                    arguments_delta,
+                                })
+                            }
+                        },
+                        _ => return .Err("stream tool_calls must be an array"),
+                    }
+                }
+                let finish_node = choice.get("finish_reason")
+                if finish_node is .Some(f) && !(f is .Null) {
+                    let finish = f.as_str() ?? ""
+                    if !valid_finish_reason(finish) {
+                        return .Err("stream finish_reason is unknown: ${escape_for_display(finish)}")
+                    }
+                    events.push(StreamEvent {
+                        kind: "finish",
+                        finish_reason: finish,
+                    })
+                }
+            }
+        },
+        _ => return .Err("stream choices must be an array"),
+    }
+    let usage_node = root.get("usage")
+    if usage_node is .Some(u) && !(u is .Null) {
+        let usage = match parse_usage(u) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        events.push(StreamEvent { kind: "usage", usage })
+    }
+    .Ok(events)
+}
+
+fn SseParser.dispatch(
+    mut parser: SseParser,
+) -> Result<Vec<StreamEvent>, str> {
+    if parser.data_lines.is_empty() {
+        return .Ok(Vec.new<StreamEvent>())
+    }
+    let payload = std.text.join(parser.data_lines, "\n")
+    parser.data_lines = []
+    if payload.trim() == "[DONE]" {
+        if parser.done {
+            return .Err("stream sent [DONE] twice")
+        }
+        parser.done = true
+        return .Ok(Vec.new<StreamEvent>())
+    }
+    if parser.done {
+        return .Err("stream sent data after [DONE]")
+    }
+    sse_chunk_events(parser, payload)
+}
+
+// Feed one transport chunk (any split point, including mid-line and
+// mid-event). Returns the events completed by this chunk. Once an
+// error is returned the parser is poisoned: further feeds refuse,
+// so a caller cannot resume a corrupt stream into a success.
+pub fn SseParser.feed(
+    mut parser: SseParser,
+    chunk: str,
+) -> Result<Vec<StreamEvent>, str> {
+    if parser.failed {
+        return .Err("stream parser already failed; start a fresh stream")
+    }
+    parser.bytes_seen = parser.bytes_seen + chunk.len()
+    if parser.bytes_seen > parser.max_stream_bytes {
+        parser.failed = true
+        return .Err("stream exceeds ${parser.max_stream_bytes} bytes")
+    }
+    parser.buffer.push(chunk)
+    let events = Vec.new<StreamEvent>()
+    loop {
+        let newline_at = parser.buffer.len()
+        let i: u64 = 0
+        loop {
+            if i >= parser.buffer.len() { break }
+            if parser.buffer.byte(i) == 10 {
+                newline_at = i
+                break
+            }
+            i = i + 1
+        }
+        if newline_at >= parser.buffer.len() { break }
+        let line = parser.buffer[0..newline_at].clone()
+        parser.buffer = parser.buffer[newline_at + 1..parser.buffer.len()].clone()
+        let clean = if line.ends_with("\r") {
+            line[0..line.len() - 1].clone()
+        } else {
+            line
+        }
+        if clean.is_empty() {
+            let dispatched = match parser.dispatch() {
+                .Ok(v) => v,
+                .Err(m) => {
+                    parser.failed = true
+                    return .Err(m)
+                },
+            }
+            for event in dispatched {
+                parser.events_seen = parser.events_seen + 1
+                if parser.events_seen > parser.max_stream_events {
+                    parser.failed = true
+                    return .Err("stream exceeds ${parser.max_stream_events} events")
+                }
+                events.push(event.clone())
+            }
+        } else if clean.starts_with(":") {
+            // SSE comment / heartbeat: ignored.
+        } else if clean.starts_with("data:") {
+            let data = clean[5..clean.len()].clone()
+            if data.starts_with(" ") {
+                data = data[1..data.len()].clone()
+            }
+            parser.data_lines.push(data)
+            if parser.data_lines.len() > 1024 {
+                parser.failed = true
+                return .Err("stream event has too many data lines")
+            }
+        } else {
+            parser.failed = true
+            return .Err("stream sent an unsupported SSE field: ${escape_for_display(clean)}")
+        }
+    }
+    if parser.buffer.len() > parser.max_stream_bytes {
+        parser.failed = true
+        return .Err("stream line exceeds byte cap")
+    }
+    .Ok(events)
+}
+
+// End of stream: only a stream that saw [DONE] with nothing left
+// buffered is a success. A truncated stream is an error, never a
+// partial answer presented as complete.
+pub fn SseParser.finish(mut parser: SseParser) -> Result<(), str> {
+    if parser.failed {
+        return .Err("stream parser already failed; start a fresh stream")
+    }
+    if !parser.buffer.trim().is_empty()
+        || !parser.data_lines.is_empty() {
+        // A final event without its terminating blank line is
+        // dispatched by some servers; accept it only if it is the
+        // [DONE] sentinel itself.
+        if !parser.buffer.trim().is_empty() {
+            let rest = parser.buffer.clone()
+            parser.buffer = ""
+            let fed = parser.feed("${rest}\n\n")
+            match fed {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+        } else {
+            let dispatched = parser.dispatch()
+            match dispatched {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+        }
+    }
+    if !parser.done {
+        return .Err("stream ended without [DONE] (truncated)")
+    }
+    .Ok(())
+}
+
+pub fn ProviderClient.chat_stream(
+    client: ProviderClient,
+    transport: (str) -> Result<str, str>,
+    request: ChatRequest,
+    on_event: (StreamEvent) -> bool,
+) -> Result<ChatResponse, str> {
+    let envelope = match client.build_envelope(request, true) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let reply = match transport(envelope) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("provider transport failed: ${safe_error_text(m)}"),
+    }
+    if reply.len() > client.config.max_stream_bytes {
+        return .Err("stream exceeds ${client.config.max_stream_bytes} bytes")
+    }
+    let parser = SseParser.new(client.config)
+    let text = ""
+    let finish = ""
+    let usage = Usage {}
+    let usage_present = false
+    let tool_ids = Vec.new<str>()
+    let tool_names = Vec.new<str>()
+    let tool_args = Vec.new<str>()
+    let offset: u64 = 0
+    loop {
+        if offset >= reply.len() { break }
+        let end = offset + 8192
+        if end > reply.len() { end = reply.len() }
+        end = std.text.floor_char_boundary(reply, end)
+        if end <= offset { end = reply.len() }
+        let chunk = reply[offset..end].clone()
+        offset = end
+        let events = match parser.feed(chunk) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        for event in events {
+            if !on_event(event.clone()) {
+                return .Err("stream cancelled by caller")
+            }
+            if event.kind == "text" {
+                text.push(event.text_delta)
+                if text.len() > client.config.max_text_bytes {
+                    return .Err("streamed text exceeds byte cap")
+                }
+            } else if event.kind == "tool_call" {
+                loop {
+                    if tool_ids.len() > event.tool_index { break }
+                    tool_ids.push("")
+                    tool_names.push("")
+                    tool_args.push("")
+                }
+                if !event.tool_id.is_empty() {
+                    if !tool_ids[event.tool_index].is_empty()
+                        && tool_ids[event.tool_index] != event.tool_id {
+                        return .Err("stream tool call id changed mid-stream")
+                    }
+                    tool_ids[event.tool_index] = event.tool_id.clone()
+                }
+                if !event.tool_name.is_empty() {
+                    if !tool_names[event.tool_index].is_empty()
+                        && tool_names[event.tool_index] != event.tool_name {
+                        return .Err("stream tool call name changed mid-stream")
+                    }
+                    tool_names[event.tool_index] = event.tool_name.clone()
+                }
+                tool_args[event.tool_index].push(event.arguments_delta)
+                if tool_args[event.tool_index].len()
+                    > client.config.max_text_bytes {
+                    return .Err("streamed tool arguments exceed byte cap")
+                }
+            } else if event.kind == "finish" {
+                if !finish.is_empty() && finish != event.finish_reason {
+                    return .Err("stream sent conflicting finish reasons")
+                }
+                finish = event.finish_reason.clone()
+            } else if event.kind == "usage" {
+                usage = event.usage
+                usage_present = true
+            }
+        }
+    }
+    match parser.finish() {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    if finish.is_empty() {
+        return .Err("stream ended without a finish_reason")
+    }
+    let parts = Vec.new<ContentPart>()
+    if !text.is_empty() {
+        parts.push(.Text(text))
+    }
+    let i: u64 = 0
+    loop {
+        if i >= tool_ids.len() { break }
+        if tool_ids[i].is_empty() || tool_names[i].is_empty() {
+            return .Err("stream tool call is missing id or name")
+        }
+        let args = match json_parse(tool_args[i]) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("streamed tool call arguments are not valid json"),
+        }
+        if !(args is .Obj(_)) {
+            return .Err("streamed tool call arguments must be a json object")
+        }
+        parts.push(.ToolCall {
+            id: tool_ids[i].clone(),
+            name: tool_names[i].clone(),
+            arguments_json: json_canonical(args),
+        })
+        i = i + 1
+    }
+    if parts.is_empty() {
+        return .Err("stream produced neither text nor tool calls")
+    }
+    if finish == "tool_calls" && tool_ids.is_empty() {
+        return .Err("stream finish_reason tool_calls without tool calls")
+    }
+    .Ok(ChatResponse {
+        id: "",
+        model: if request.model.is_empty() {
+            client.config.model.clone()
+        } else {
+            request.model.clone()
+        },
+        message: Message {
+            role: .Assistant,
+            parts,
+            provenance: "provider-untrusted",
+        },
+        finish_reason: finish,
+        usage,
+        usage_present,
+        raw_json: "",
+    })
+}
+
+// ---------- local mock provider (tests and demos) ----------
+
+// Scripted provider transport: returns `sse` when the envelope body
+// asks for streaming, `response` otherwise. Every envelope is
+// recorded, so tests can assert exactly what would have been sent
+// -- including that a refused request sent nothing. Caps mirror
+// MockServer: oversized input is refused, not recorded.
+pub struct MockProvider {
+    response: str = "",
+    sse: str = "",
+    requests: Vec<str> = [],
+    fail_with: str = "",
+}
+
+pub fn MockProvider.new(response: str, sse: str) -> MockProvider {
+    MockProvider { response: response.clone(), sse: sse.clone() }
+}
+
+pub fn MockProvider.handle(
+    mut mock: MockProvider,
+    envelope: str,
+) -> Result<str, str> {
+    if envelope.len() > MAX_MOCK_REQUEST_BYTES {
+        return .Err("mock provider: request exceeds byte cap")
+    }
+    if mock.requests.len() >= MAX_MOCK_REQUESTS {
+        return .Err("mock provider: recorded request log is full")
+    }
+    mock.requests.push(envelope.clone())
+    if !mock.fail_with.is_empty() {
+        return .Err(mock.fail_with.clone())
+    }
+    let parsed = match json_parse(envelope) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("mock provider: envelope is not valid json"),
+    }
+    let body = parsed.get("body")
+    let stream = false
+    if body is .Some(b) {
+        let stream_node = b.get("stream")
+        if stream_node is .Some(s) {
+            stream = s.as_bool() ?? false
+        }
+    }
+    if stream {
+        if mock.sse.len() > 4194304 {
+            return .Err("mock provider: sse exceeds byte cap")
+        }
+        .Ok(mock.sse.clone())
+    } else {
+        if mock.response.len() > MAX_MOCK_RESPONSE_BYTES {
+            return .Err("mock provider: response exceeds byte cap")
+        }
+        .Ok(mock.response.clone())
+    }
+}

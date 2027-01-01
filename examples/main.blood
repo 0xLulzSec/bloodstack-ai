@@ -85,4 +85,35 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         },
     }
     std.sys.Stdio.write_out("${report.summary()}\n")?
+
+    // Provider client against a local mock (no network, no key).
+    let provider = match ProviderClient.new(ProviderConfig {
+        base_url: "https://api.example.com/v1",
+        model: "demo-model",
+    }) {
+        .Ok(c) => c,
+        .Err(m) => {
+            std.sys.Stdio.write_out("provider config failed: ${m}\n")?
+            return
+        },
+    }
+    let mock_provider = MockProvider.new(
+        "{\"id\":\"demo-1\",\"model\":\"demo-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello from mock provider\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"streamed \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    match provider.chat(
+        { envelope => mock_provider.handle(envelope) },
+        ChatRequest { messages: [user_message("hello")] }) {
+        .Ok(reply) => std.sys.Stdio.write_out(
+            "provider: ${reply.message.text()}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("provider failed: ${m}\n")?,
+    }
+    match provider.chat_stream(
+        { envelope => mock_provider.handle(envelope) },
+        ChatRequest { messages: [user_message("hello")] },
+        { _event => true }) {
+        .Ok(reply) => std.sys.Stdio.write_out(
+            "provider stream: ${reply.message.text()}\n")?,
+        .Err(m) => std.sys.Stdio.write_out(
+            "provider stream failed: ${m}\n")?,
+    }
 }
